@@ -70,6 +70,7 @@ import torch.nn.functional as F
 import thrindex.snn as snn
 from thrindex.compile import compile_model
 from thrindex.encoders import rate as rate_encode
+from thrindex.train import count_correct, rate_loss
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 
@@ -200,7 +201,7 @@ def train_epoch(
 ) -> float:
     model.train()
     total_loss = 0.0
-    n_batches = 0
+    seen = 0
     enc_gen = torch.Generator(device=device)
     enc_gen.manual_seed(SEED)
 
@@ -214,16 +215,17 @@ def train_epoch(
         x_spikes = rate_encode(x, T=T, generator=enc_gen)
 
         out = model(x_spikes)              # [T, B, N_CLASSES]
-        rates = out.mean(dim=0)            # [B, N_CLASSES]
-        loss = F.cross_entropy(rates, y)
+        loss = rate_loss(out, y)
         optimizer.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
         optimizer.step()
-        total_loss += loss.item()
-        n_batches += 1
+        # Same reduction as the desktop app: each sample counts once.
+        samples = int(y.shape[0])
+        total_loss += float(loss.detach()) * samples
+        seen += samples
 
-    return total_loss / n_batches
+    return total_loss / seen
 
 
 def evaluate(
@@ -248,8 +250,7 @@ def evaluate(
             x_spikes = rate_encode(x, T=T, generator=eval_gen)
             out = model(x_spikes)          # [T, B, N_CLASSES]
             rates = out.mean(0)            # [B, N_CLASSES] — mean firing rate
-            pred = rates.argmax(1)
-            correct += (pred == y).sum().item()
+            correct += count_correct(out, y)
             # Anomaly score: softmax probability of class-1
             score = F.softmax(rates, dim=1)[:, 1]
             all_scores.extend(score.cpu().tolist())

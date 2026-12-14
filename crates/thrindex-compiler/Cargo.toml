@@ -1,6 +1,6 @@
 [package]
 name = "thrindex-compiler"
-version = "0.3.0"
+version = "0.7.0"
 edition = "2024"
 description = "Compiler front: capture → validate → lower Graph IR to target artifacts (ADR-0008, ADR-0009)"
 license = "Apache-2.0"
@@ -26,4 +26,4 @@ crc32fast = "1"
 # Justification: snapshot tests for §30-format error messages (ENGINEERING.md).
 insta = "1"
 # Justification: backward-compat test loads M2 artifacts through thrindex-sim.
-thrindex-sim = { path = "../thrindex-sim", version = "0.2.0" }
+thrindex-sim = { path = "../thrindex-sim", version = "0.3.0" }

@@ -51,6 +51,42 @@ fn compile_round_trips_through_the_parser() {
 }
 
 #[test]
+fn a_neuron_layer_round_trips_through_the_parser_and_counts_its_weights() {
+    use thrindex_artifact::Layer;
+
+    let dense = B64.encode(vec![0u8; 2 * 2 * 4]);
+    let recurrent = B64.encode(vec![0u8; 2 * 2 * 4]);
+    let ir = format!(
+        r#"{{
+          "dt_ms": 1.0,
+          "layers": [
+            {{"type":"dense","in_features":2,"out_features":2,"weights_b64":"{dense}","bias_b64":null,"delays":null}},
+            {{"type":"neuron","tau_mem":20.0,"tau_syn":5.0,"synapse":"alpha","spiking":true,
+              "threshold":1.0,"reset":"subtract","tau_adapt":100.0,"adapt":0.2,
+              "recurrent":{{"size":2,"weights_b64":"{recurrent}"}}}}
+          ]
+        }}"#
+    );
+    let report = compile(&ir, "sim").expect("compile");
+    let artifact = parse(&report.thx_json).expect("parse");
+    let layers = artifact.layers().expect("typed layers");
+    let Layer::Neuron(neuron) = &layers[1] else {
+        panic!("layer 1 should be a neuron, got {:?}", layers[1]);
+    };
+    assert!(neuron.spiking);
+    assert_eq!(neuron.synapse, "alpha");
+    assert_eq!(neuron.recurrent_size, Some(2));
+    assert!(neuron.rho.is_some_and(|rho| rho > 0.98 && rho < 1.0));
+    let summary = artifact.resource_summary();
+    assert_eq!(summary.lif_neuron_count, 2);
+    assert_eq!(
+        summary.total_weight_count,
+        4 + 4,
+        "dense 2×2 plus recurrent 2×2"
+    );
+}
+
+#[test]
 fn tampered_capability_hash_is_rejected() {
     let report = compile(&dense_lif_ir(), "sim").expect("compile");
     let mut value: serde_json::Value = serde_json::from_str(&report.thx_json).unwrap();
@@ -67,6 +103,9 @@ fn tampered_capability_hash_is_rejected() {
 
 #[test]
 fn tampered_resource_report_is_rejected() {
+    // Editing the outer model without resealing model_canonical must fail the
+    // seal check. (A lying report that is also re-sealed is covered by the
+    // geometry checker once the seal matches.)
     let report = compile(&dense_lif_ir(), "sim").expect("compile");
     let mut value: serde_json::Value = serde_json::from_str(&report.thx_json).unwrap();
     value["model"]["resource_report"]["input_shape"] = serde_json::json!(999);
@@ -74,7 +113,7 @@ fn tampered_resource_report_is_rejected() {
     let err = parse(&tampered).expect_err("bad resource report");
     let msg = err.to_string();
     assert!(
-        msg.contains("input_shape") && msg.contains("999"),
-        "expected the disagreed field, got {msg}"
+        msg.contains("model_canonical") || msg.contains("edited after sealing"),
+        "expected a seal mismatch for an unresealed model edit, got {msg}"
     );
 }

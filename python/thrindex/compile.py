@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import struct
 import sys
 import warnings
@@ -38,6 +39,7 @@ from torch import Tensor
 from thrindex.snn.conv2d import Conv2d as ThxConv2d
 from thrindex.snn.dense import Dense as ThxDense
 from thrindex.snn.lif import LIF
+from thrindex.snn.readout import LI
 from thrindex.snn.sequential import Sequential
 
 if TYPE_CHECKING:
@@ -103,6 +105,12 @@ def _build_ir_json(model: Sequential, dt_ms: float = 1.0) -> str:
     - Conv2d: weights, channels, kernel shape, stride, padding — **no delays**
       (Conv2d-delay support deferred, ADR-0009 v1 scope).
     """
+    for index, layer in enumerate(model.layers[:-1]):
+        if isinstance(layer, LI):
+            raise ValueError(
+                f"layer {index} is an LI readout, which must be the last layer: "
+                "its output is a membrane potential, not spikes."
+            )
     layers: list[dict[str, Any]] = [_serialise_layer_ir(layer) for layer in model.layers]
     ir: dict[str, Any] = {"dt_ms": dt_ms, "layers": layers}
     return json.dumps(ir)
@@ -114,12 +122,14 @@ def _serialise_layer_ir(layer: nn.Module) -> dict[str, Any]:
     if isinstance(layer, ThxConv2d):
         return _serialise_conv2d_ir(layer)
     if isinstance(layer, LIF):
-        return _serialise_lif_ir(layer)
+        return _serialise_lif_ir(layer) if layer.is_plain else _serialise_neuron_ir(layer)
+    if isinstance(layer, LI):
+        return _serialise_neuron_ir(layer)
     if isinstance(layer, nn.Flatten):
         return _serialise_flatten_ir(layer)
     raise TypeError(
         f"unsupported layer type for compile_model: {type(layer).__name__}. "
-        "Only Dense, Conv2d, LIF, and Flatten are supported."
+        "Only Dense, Conv2d, LIF, LI, and Flatten are supported."
     )
 
 
@@ -149,6 +159,38 @@ def _serialise_lif_ir(layer: LIF) -> dict[str, Any]:
         "threshold": float(layer.threshold),
         "reset": layer.reset,
     }
+
+
+def _serialise_neuron_ir(layer: LIF | LI) -> dict[str, Any]:
+    """A neuron the plain ``"lif"`` entry cannot describe (ADR-0008 two-level rule).
+
+    Continuous parameters only. ``tau_mem`` is ``null`` for a neuron that does
+    not leak. A learned time constant or threshold is written as its current value.
+    """
+    body: dict[str, Any] = {
+        "type": "neuron",
+        "tau_mem": None if math.isinf(layer.tau_mem) else float(layer.tau_mem),
+        "tau_syn": float(layer.tau_syn) if layer.tau_syn is not None else None,
+        "synapse": layer.synapse,
+        "spiking": isinstance(layer, LIF),
+        "threshold": None,
+        "reset": None,
+        "tau_adapt": None,
+        "adapt": 0.0,
+        "recurrent": None,
+    }
+    if isinstance(layer, LIF):
+        body["threshold"] = float(layer.threshold)
+        body["reset"] = layer.reset
+        if layer.tau_adapt is not None:
+            body["tau_adapt"] = float(layer.tau_adapt)
+            body["adapt"] = float(layer.adapt)
+        if layer.recurrent is not None and layer.recurrent_size is not None:
+            body["recurrent"] = {
+                "size": layer.recurrent_size,
+                "weights_b64": _to_b64(layer.recurrent.weight.detach().cpu()),
+            }
+    return body
 
 
 def _serialise_conv2d_ir(layer: ThxConv2d) -> dict[str, Any]:

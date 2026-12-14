@@ -34,5 +34,8 @@ pub mod sim_backend;
 pub(crate) mod spatial;
 
 pub use error::SimError;
-pub use sim::{SimConfig, SimOutput, SimStats, render_transcript};
+pub use sim::{
+    EnergyModel, MembraneTrace, RecordedOutput, SimConfig, SimOutput, SimStats, render_transcript,
+    run_recorded,
+};
 pub use sim_backend::SimBackend;

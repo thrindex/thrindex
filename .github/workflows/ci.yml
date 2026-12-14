@@ -106,3 +106,7 @@ jobs:
       # Gate 8: pytest
       - name: pytest
         run: pytest python/tests/ -v
+
+      # Gate 9: the MNIST example's own smoke test (synthetic data, no download)
+      - name: MNIST example smoke test
+        run: python python/examples/mnist_lif.py --smoke-test

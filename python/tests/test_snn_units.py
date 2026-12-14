@@ -606,6 +606,17 @@ class TestAccuracy:
         labels = torch.tensor([0, 0, 0, 0])
         assert accuracy(spikes, labels) == 0.5
 
+    def test_one_of_three_is_the_exact_fraction(self) -> None:
+        from thrindex.train import accuracy, count_correct
+
+        spikes = torch.zeros(1, 3, 2)
+        spikes[0, 0, 0] = 1.0  # correct
+        spikes[0, 1, 1] = 1.0  # wrong
+        spikes[0, 2, 1] = 1.0  # wrong
+        labels = torch.tensor([0, 0, 0])
+        assert count_correct(spikes, labels) == 1
+        assert accuracy(spikes, labels) == 1 / 3
+
     def test_returns_float(self) -> None:
         from thrindex.train import accuracy
 
@@ -623,3 +634,25 @@ class TestAccuracy:
         spikes[8:, 0, 1] = 1.0   # class 1: 2 spikes
         labels = torch.tensor([0])
         assert accuracy(spikes, labels) == 1.0
+
+    def test_silent_sample_is_never_class_zero(self) -> None:
+        from thrindex.train import accuracy, count_correct, count_silent
+
+        # All-zero rates → argmax would pick class 0. That must not count as correct.
+        spikes = torch.zeros(5, 3, 4)
+        labels = torch.tensor([0, 1, 0])
+        assert count_silent(spikes) == 3
+        assert count_correct(spikes, labels) == 0
+        assert accuracy(spikes, labels) == 0.0
+
+    def test_silent_among_spiking_does_not_inflate_accuracy(self) -> None:
+        from thrindex.train import accuracy, count_correct, count_silent
+
+        spikes = torch.zeros(1, 3, 2)
+        spikes[0, 0, 0] = 1.0  # predicts 0, label 0 → correct
+        # sample 1 silent, label 0 → must NOT count as correct
+        spikes[0, 2, 1] = 1.0  # predicts 1, label 1 → correct
+        labels = torch.tensor([0, 0, 1])
+        assert count_silent(spikes) == 1
+        assert count_correct(spikes, labels) == 2
+        assert accuracy(spikes, labels) == 2 / 3

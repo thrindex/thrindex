@@ -27,8 +27,10 @@ The figure sits in the range reported by published digital designs:
 - TrueNorth (IBM, 28nm): ~26 pJ/syn-op at the chip level (higher due to older node)
 - Academic TSMC 7nm designs: ~0.3–1.0 pJ/syn-op reported
 
-0.5 pJ is a representative published figure. It is not a measurement this
-repository made, and `thrindex run` does not take a coefficient flag.
+0.5 pJ is a representative published figure used only by this benchmark
+harness. It is not a measurement this repository made. `thrindex run` prints
+energy only when both `--pj-per-syn-op` and `--energy-source` are supplied;
+the SDK has no default coefficient.
 
 ### MLP energy
 

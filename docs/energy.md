@@ -1,33 +1,60 @@
 # Modeled Energy Estimates
 
-`thrindex run` prints a modeled energy estimate alongside the spike raster.
-This document defines the formula, the default coefficient, and its provenance.
+`thrindex run` can print a modeled energy estimate alongside the spike raster.
+This document defines the formula and how the coefficient is supplied. There is
+**no default coefficient** in the SDK.
 
 ## Formula
 
 ```
-E = Σ_layer  (pre_spikes_in_layer × fan_out_of_layer)  ×  coefficient
+E = Σ_layer  (active_inputs_in_layer × fan_out_of_layer)  ×  coefficient
 ```
 
 Where:
 
 | Symbol | Meaning |
 |--------|---------|
-| `pre_spikes_in_layer` | Number of spike events from the pre-synaptic population across all timesteps |
-| `fan_out_of_layer` | Number of post-synaptic connections per neuron (= output dimension for Dense layers) |
-| `coefficient` | Energy per synaptic operation, in pJ (default: **0.5 pJ/syn-op**) |
+| `active_inputs_in_layer` | Number of nonzero inputs to the layer, summed over all timesteps |
+| `fan_out_of_layer` | Number of post-synaptic connections per input (= output dimension for Dense layers) |
+| `coefficient` | Energy per synaptic operation, in pJ — **caller-supplied** |
 
-The product `pre_spikes × fan_out` is the number of **synaptic operations** (multiply-accumulates) triggered by spikes.  This is the standard metric for neuromorphic energy.
+The product `active_inputs × fan_out` is the number of **synaptic operations**:
+one weighted update per connection for every input that is not zero. This is
+the standard event-driven metric for neuromorphic energy.
 
-## Default coefficient
+An input counts once whatever its value. A binary spike, a spike count of 3 in
+one bin, and a graded value of 0.3 are each one update per connection,
+carrying that value; a zero triggers none. To count three spikes as three
+events, give them separate timesteps. A Dense or Conv2d layer fed directly by
+another Dense or Conv2d layer, with no LIF between them, receives real-valued
+activations, and every nonzero one is counted.
 
-The default of **0.5 pJ/syn-op** is a round figure taken from published
-papers. It is not a measurement from a device, and this SDK does not
-change it from the command line.
+## Supplying a coefficient
+
+Energy appears in the transcript only when the caller provides **both**:
+
+1. a positive, finite energy per synaptic operation (pJ), and
+2. a non-empty source string (citation, process node, and what the figure is for).
+
+CLI:
+
+```
+thrindex run model.thx --pj-per-syn-op 0.9 --energy-source "your checked citation"
+```
+
+Python (`thrindex._core.run_sim`):
+
+```python
+run_sim(path, spikes, pj_per_syn_op=0.9, energy_source="your checked citation")
+```
+
+Without both arguments, the transcript prints **synaptic ops only** and omits
+energy. The SDK does not invent a figure.
 
 ## Example calculation
 
-A `Dense(700→512) → LIF → Dense(512→20) → LIF` model, 100 timesteps, 10% spike rate:
+A `Dense(700→512) → LIF → Dense(512→20) → LIF` model, 100 timesteps, 10% spike rate,
+with a caller-supplied coefficient of **0.9 pJ/syn-op**:
 
 ```
 Layer 1 (Dense 700→512):
@@ -45,18 +72,21 @@ Layer 3 (Dense 512→20):
 Layer 4 (LIF 20):  no synaptic ops
 
 Total ops   = 3,584,000 + 102,400 = 3,686,400
-Energy      = 3,686,400 × 0.5 pJ = 1,843,200 pJ ≈ 1.84 µJ
+Energy      = 3,686,400 × 0.9 pJ = 3,317,760 pJ ≈ 3.32 µJ
 ```
 
-The CLI prints both the op count and the energy estimate so the coefficient's impact
-is visible.
+The CLI prints the op count always, and the energy estimate only when a model
+was supplied, so the coefficient and its source stay visible next to the number.
 
 ## Interpreting the estimate
 
-This is a **model**, not a measurement.  It captures the spike-driven, event-based
+This is a **model**, not a measurement. It captures the spike-driven, event-based
 efficiency advantage of neuromorphic computing: energy scales with spike count, not
-with model parameter count.  A fully-dense ANN layer with the same parameter count
+with model parameter count. A fully-dense ANN layer with the same parameter count
 would perform all multiplications every timestep, consuming roughly `1/spike_rate`× more
 energy for the same architecture.
+
+The transcript labels energy as modelled and not measured. It excludes memory
+access, neuron updates, and static power.
 
 For hardware-measured power, see the device datasheet for the specific target.

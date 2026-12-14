@@ -53,6 +53,10 @@ pub enum GraphLayer {
     /// Leaky Integrate-and-Fire neuron layer (continuous parameters — no `alpha`).
     Lif(GraphLif),
 
+    /// A neuron the plain [`GraphLif`] cannot describe: non-leaky, alpha synapse,
+    /// adaptive threshold, recurrent, or a non-spiking readout.
+    Neuron(GraphNeuron),
+
     /// 2-D convolutional layer.
     ///
     /// Conv2d-delay support is **deferred** (ADR-0009 v1 scope).
@@ -128,6 +132,50 @@ pub struct GraphLif {
 
     /// Reset mode string — validated to [`ResetMode`] by the validate pass (E0107).
     pub reset: String,
+}
+
+/// A neuron layer with any of the features the plain [`GraphLif`] lacks.
+///
+/// Continuous parameters only (ADR-0008 two-level rule): time constants in ms,
+/// never a resolved `alpha`, `alpha_syn`, or `rho`.  Unknown fields are refused,
+/// so a parameter this compiler does not understand cannot be dropped silently.
+///
+/// Update per step, for `spiking`:
+/// `I_t = synapse(x_t + W_rec · spk_{t−1})`, `mem_t = alpha · mem_{t−1} + I_t`,
+/// `theta_t = threshold + adapt · a_{t−1}`, `spk_t = H(mem_t − theta_t)`, reset,
+/// `a_t = rho · a_{t−1} + spk_t`.  A readout (`spiking = false`) stops after
+/// `mem_t`, which is its output.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphNeuron {
+    /// Membrane time constant in ms, `> dt_ms`.  `None` = no leak (alpha = 1).
+    pub tau_mem: Option<f64>,
+    /// Synaptic time constant in ms, `> dt_ms`.  `None` = no synaptic filtering.
+    pub tau_syn: Option<f64>,
+    /// `"exponential"` or `"alpha"`; `"alpha"` needs `tau_syn`.
+    pub synapse: String,
+    /// `false` for a non-spiking readout, which must be the last layer.
+    pub spiking: bool,
+    /// Firing threshold; required when `spiking`, absent otherwise.
+    pub threshold: Option<f32>,
+    /// Reset mode string; required when `spiking`, absent otherwise.
+    pub reset: Option<String>,
+    /// Threshold adaptation time constant in ms; set together with `adapt > 0`.
+    pub tau_adapt: Option<f64>,
+    /// Threshold increase per spike; `0` without adaptation.
+    pub adapt: f32,
+    /// Recurrent weights; spiking layers only.
+    pub recurrent: Option<GraphRecurrent>,
+}
+
+/// Square recurrent weight matrix of a [`GraphNeuron`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GraphRecurrent {
+    /// Number of neurons `n`.
+    pub size: usize,
+    /// Base64 little-endian `f32`, row-major `[n × n]`: row = receiving neuron.
+    pub weights_b64: String,
 }
 
 /// Conv2d layer in the Graph IR.

@@ -115,7 +115,7 @@ pub(crate) fn conv2d(
                                     * layer.kernel_w)
                                     + kx];
                             acc += weight * sample;
-                            if sample > 0.5 {
+                            if sample != 0.0 {
                                 ops += 1;
                             }
                         }
@@ -290,7 +290,8 @@ mod tests {
         let input = Activation::flat(vec![1.0, 0.0, 0.5, 4.0]);
         let (out, ops) = conv2d(&input, &layer, 0).unwrap();
         assert_eq!(out.values, vec![2.0, 0.0, 1.0, 8.0]);
-        assert_eq!(ops, 2);
+        // Three nonzero inputs (1.0, 0.5, 4.0), one connection each. The zero is skipped.
+        assert_eq!(ops, 3);
         assert_eq!(out.spatial, Some((1, 2, 2)));
     }
 }

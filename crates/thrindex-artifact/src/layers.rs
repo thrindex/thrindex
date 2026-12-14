@@ -24,6 +24,7 @@ use crate::error::ArtifactError;
 pub enum Layer {
     Dense(DenseLayer),
     Lif(LifLayer),
+    Neuron(NeuronLayer),
     Conv2d(Conv2dLayer),
     Flatten(FlattenLayer),
 }
@@ -59,6 +60,38 @@ pub struct LifLayer {
     pub alpha_syn: Option<f64>,
     /// `"subtract"` or `"zero"`.
     pub reset: String,
+}
+
+/// A neuron the `lif` entry cannot describe: alpha synapse, adaptive
+/// threshold, recurrent weights, or a non-spiking readout.
+///
+/// Constants are resolved for the artifact's `dt`, like [`LifLayer`].
+/// Unknown fields are refused.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NeuronLayer {
+    /// `false` for a non-spiking readout; its output is the membrane potential.
+    pub spiking: bool,
+    /// `exp(-dt/tau_mem)`; `1.0` for a neuron that does not leak.
+    pub alpha: f64,
+    /// `"exponential"` or `"alpha"`.
+    pub synapse: String,
+    /// `exp(-dt/tau_syn)`, or `None` without synaptic filtering.
+    pub alpha_syn: Option<f64>,
+    /// `e·dt/tau_syn` for an alpha synapse: the current peaks at 1 when `t = tau_syn`.
+    pub alpha_syn_scale: Option<f64>,
+    /// Firing threshold; `None` for a readout.
+    pub threshold: Option<f64>,
+    /// `"subtract"` or `"zero"`; `None` for a readout.
+    pub reset: Option<String>,
+    /// `exp(-dt/tau_adapt)` of an adaptive threshold, or `None`.
+    pub rho: Option<f64>,
+    /// Threshold increase per spike; `0` without adaptation.
+    pub adapt: f64,
+    /// Number of neurons of a recurrent layer, or `None`.
+    pub recurrent_size: Option<usize>,
+    /// Base64 little-endian f32 recurrent weights `[n × n]`, row = receiving neuron.
+    pub recurrent_weights_b64: Option<String>,
 }
 
 /// 2D convolutional layer.
@@ -106,6 +139,7 @@ pub struct FlattenLayer {
 enum LayerWire {
     Dense(DenseLayer),
     Lif(LifLayer),
+    Neuron(NeuronLayer),
     Conv2d(Conv2dLayer),
     Flatten(FlattenLayer),
 }
@@ -123,6 +157,7 @@ pub fn parse_layer(v: &serde_json::Value) -> Result<Layer, ArtifactError> {
     Ok(match wire {
         LayerWire::Dense(d) => Layer::Dense(d),
         LayerWire::Lif(l) => Layer::Lif(l),
+        LayerWire::Neuron(n) => Layer::Neuron(n),
         LayerWire::Conv2d(c) => Layer::Conv2d(c),
         LayerWire::Flatten(f) => Layer::Flatten(f),
     })

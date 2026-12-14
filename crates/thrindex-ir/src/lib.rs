@@ -28,5 +28,6 @@
 pub mod graph;
 
 pub use graph::{
-    Delays, GraphConv2d, GraphDense, GraphFlatten, GraphLayer, GraphLif, GraphModel, ResetMode,
+    Delays, GraphConv2d, GraphDense, GraphFlatten, GraphLayer, GraphLif, GraphModel, GraphNeuron,
+    GraphRecurrent, ResetMode,
 };

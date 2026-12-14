@@ -1,11 +1,12 @@
 """Spike encoders: convert continuous inputs to spike trains.
 
-Three encoders are provided:
+Four encoders are provided:
 
 - :func:`rate` — Bernoulli-sampled spikes proportional to input value.
   **Requires an explicit** :class:`torch.Generator`; never touches global RNG state.
 - :func:`latency` — deterministic temporal coding; higher inputs spike earlier.
 - :func:`delta` — deterministic change coding; spikes on absolute change above a threshold.
+- :func:`direct` — no spikes: the value itself is the input current at every step.
 
 Design constraint (Playbook §23, no hidden global state):
     ``rate`` requires an explicit ``generator`` argument.  Callers are responsible for
@@ -23,7 +24,36 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-__all__ = ["delta", "latency", "rate"]
+__all__ = ["delta", "direct", "latency", "rate"]
+
+
+def direct(x: Tensor, T: int) -> Tensor:
+    """Direct encoder: present the analog value as input current at every timestep.
+
+    The first layer receives ``x`` unchanged at each of the ``T`` steps, and its
+    neurons turn it into spikes — the input encoding used by most recent
+    image-classification SNNs (Rathi & Roy, 2021; Wu et al., 2019).  No
+    clamping and no randomness.
+
+    In the simulator every nonzero input value is one synaptic event per
+    connection, so a dense analog input costs one operation per connection and
+    step; the counts say so.
+
+    Parameters
+    ----------
+    x:
+        Input tensor, shape ``[batch, *]``.
+    T:
+        Number of timesteps, at least 1.
+
+    Returns
+    -------
+    Tensor
+        ``[T, *x.shape]``, each step a copy of ``x``.
+    """
+    if T < 1:
+        raise ValueError(f"direct encoder: T={T} must be at least 1.")
+    return x.unsqueeze(0).expand(T, *x.shape).clone()
 
 
 def rate(x: Tensor, T: int, generator: torch.Generator) -> Tensor:

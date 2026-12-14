@@ -1,0 +1,8 @@
+---
+source: crates/thrindex-compiler/tests/error_snapshots.rs
+expression: err.to_string()
+---
+E0110: invalid neuron parameters in layer 0: a readout is not the last layer
+Why: its output is a membrane potential, not spikes
+Fix: move the readout to the end of the model
+Docs: https://docs.thrindex.com/errors/E0110

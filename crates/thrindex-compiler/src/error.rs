@@ -1,6 +1,6 @@
 //! `E####` error codes for `thrindex-compiler`.
 //!
-//! Codes E0101–E0109 are the M3 compiler range (E0100–E0199, per `docs/errors/README.md`).
+//! Codes E0101–E0110 are in the compiler range (E0100–E0199, per `docs/errors/README.md`).
 //! Each variant maps 1:1 to a stable `E####` code.
 //! Every display string is the §30 four-part contract (What / Why / Fix / Docs),
 //! and is snapshot-tested.
@@ -140,5 +140,22 @@ pub enum CompileError {
         layer_idx: usize,
         expected: usize,
         got: usize,
+    },
+
+    /// E0110 — a neuron layer's parameters do not describe a valid neuron.
+    ///
+    /// Covers the `neuron` layer: time constants, synapse shape, threshold and
+    /// reset presence, adaptation, recurrent weights, and readout placement.
+    #[error(
+        "E0110: invalid neuron parameters in layer {layer_idx}: {message}\n\
+         Why: {reason}\n\
+         Fix: {fix}\n\
+         Docs: https://docs.thrindex.com/errors/E0110"
+    )]
+    InvalidNeuron {
+        layer_idx: usize,
+        message: String,
+        reason: String,
+        fix: String,
     },
 }

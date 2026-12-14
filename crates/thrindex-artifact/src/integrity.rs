@@ -58,6 +58,35 @@ pub(crate) fn verify_crc32(model_canonical: &str, expected_hex: &str) -> Result<
     Ok(())
 }
 
+/// Require the file's raw `model` block to equal `parse(model_canonical)`.
+///
+/// The CRC only covers `model_canonical`. Without this check, an edited
+/// `model.layers` would still parse after a successful CRC. The raw JSON is
+/// compared, not a re-serialised typed struct, so fields this crate does not
+/// model are compared too and never dropped.
+pub(crate) fn verify_model_matches_canonical(
+    content: &str,
+    model_canonical: &str,
+) -> Result<(), ArtifactError> {
+    let root: serde_json::Value =
+        serde_json::from_str(content).map_err(|e| ArtifactError::JsonParse {
+            detail: e.to_string(),
+        })?;
+    let outer = root.get("model").ok_or_else(|| ArtifactError::JsonParse {
+        detail: "artifact is missing the model block".into(),
+    })?;
+    let sealed: serde_json::Value =
+        serde_json::from_str(model_canonical).map_err(|e| ArtifactError::JsonParse {
+            detail: format!("model_canonical is not valid JSON: {e}"),
+        })?;
+    if outer != &sealed {
+        return Err(ArtifactError::InvalidContent {
+            detail: "model does not match metadata.model_canonical (edited after sealing)".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Compute the SHA-256 of `bytes` and return a lowercase 64-char hex string.
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();

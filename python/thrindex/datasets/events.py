@@ -27,7 +27,7 @@ def load_nmnist(
     timesteps: int = 20,
 ) -> SpikeDataset:
     """N-MNIST, Orchard et al. 2015. Sensor ``(34, 34, 2)``."""
-    return _load_tonic("NMNIST", root, split, timesteps=timesteps, source="nmnist")
+    return _materialize("nmnist", root, split, timesteps=timesteps)
 
 
 def load_dvs_gesture(
@@ -37,7 +37,7 @@ def load_dvs_gesture(
     timesteps: int = 20,
 ) -> SpikeDataset:
     """DVS Gesture, Amir et al. 2017. Sensor ``(128, 128, 2)``."""
-    return _load_tonic("DVSGesture", root, split, timesteps=timesteps, source="dvs_gesture")
+    return _materialize("dvs_gesture", root, split, timesteps=timesteps)
 
 
 def load_cifar10_dvs(
@@ -57,7 +57,7 @@ def load_cifar10_dvs(
             "The published files have no train/test cut; use split='all' and "
             "hold out rows yourself."
         )
-    return _load_tonic("CIFAR10DVS", root, split, timesteps=timesteps, source="cifar10_dvs")
+    return _materialize("cifar10_dvs", root, split, timesteps=timesteps)
 
 
 def tonic_frame_to_torch(sample: Tensor) -> Tensor:
@@ -75,51 +75,92 @@ def tonic_frame_to_torch(sample: Tensor) -> Tensor:
     return sample.clamp(0.0, 1.0).permute(0, 1, 3, 2).contiguous()
 
 
-def _load_tonic(
-    class_name: str,
+class EventCameraSplit:
+    """One tonic split, read one recording at a time.
+
+    ``at`` returns ``([T, C, H, W], label)``. Nothing here stacks the split.
+    """
+
+    def __init__(self, dataset: Any, *, timesteps: int) -> None:
+        self._dataset = dataset
+        self.timesteps = timesteps
+
+    def __len__(self) -> int:
+        return len(self._dataset)
+
+    def at(self, index: int) -> tuple[Tensor, int]:
+        sample, label = self._dataset[index]
+        frame = tonic_frame_to_torch(torch.as_tensor(sample, dtype=torch.float32))
+        return frame, int(label)
+
+    def close(self) -> None:
+        return None
+
+
+_CAMERA = {
+    "nmnist": "NMNIST",
+    "dvs_gesture": "DVSGesture",
+    "cifar10_dvs": "CIFAR10DVS",
+}
+
+
+def open_event_camera(
+    kind: str,
     root: str | Path,
     split: str,
     *,
     timesteps: int,
-    source: str,
-) -> SpikeDataset:
+) -> EventCameraSplit:
+    """Open one event-camera split without stacking its frames."""
+    class_name = _CAMERA.get(kind)
+    if class_name is None:
+        raise ValueError(f"kind={kind!r} is not an event-camera dataset")
     if timesteps < 1:
         raise ValueError(f"timesteps={timesteps} must be at least 1")
     try:
-        import tonic  # pyright: ignore[reportMissingImports]
-        import tonic.transforms as transforms  # pyright: ignore[reportMissingImports]
+        import tonic.datasets as datasets
+        import tonic.transforms as transforms
     except ImportError as exc:
         raise ImportError(
             "tonic is required for event-camera datasets. "
             "Install it with: pip install 'thrindex[datasets]'"
         ) from exc
 
-    dataset_cls = getattr(tonic.datasets, class_name)
+    dataset_cls = getattr(datasets, class_name)
     sensor = tuple(dataset_cls.sensor_size)
     frame = transforms.ToFrame(sensor_size=sensor, n_time_bins=timesteps)
     kwargs: dict[str, Any] = {"save_to": str(root), "transform": frame}
-    parameters = inspect.signature(dataset_cls.__init__).parameters
-    if "train" in parameters:
+    if "train" in inspect.signature(dataset_cls.__init__).parameters:
         if split not in ("train", "test"):
             raise ValueError(f"split={split!r} must be 'train' or 'test' for {class_name}")
         kwargs["train"] = split == "train"
-    dataset = dataset_cls(**kwargs)
+    elif split != "all":
+        raise ValueError(f"split={split!r} is not a split of {class_name}; use 'all'")
+    return EventCameraSplit(dataset_cls(**kwargs), timesteps=timesteps)
 
-    frames: list[Tensor] = []
-    labels: list[int] = []
-    for index in range(len(dataset)):
-        sample, label = dataset[index]
-        tensor = tonic_frame_to_torch(torch.as_tensor(sample, dtype=torch.float32))
-        frames.append(tensor)
-        labels.append(int(label))
-    if not frames:
+
+def _materialize(kind: str, root: str | Path, split: str, *, timesteps: int) -> SpikeDataset:
+    view = open_event_camera(kind, root, split, timesteps=timesteps)
+    if len(view) == 0:
+        dataset_cls_name = _CAMERA[kind]
+        import tonic.datasets as datasets
+
+        sensor = tuple(getattr(datasets, dataset_cls_name).sensor_size)
         spikes = torch.zeros(0, timesteps, sensor[2], sensor[1], sensor[0])
+        labels: Tensor = torch.zeros(0, dtype=torch.long)
     else:
+        frames = []
+        label_values = []
+        for index in range(len(view)):
+            frame, label = view.at(index)
+            frames.append(frame)
+            label_values.append(label)
         spikes = torch.stack(frames, dim=0)
+        labels = torch.tensor(label_values, dtype=torch.long)
     return SpikeDataset(
         spikes=spikes,
-        labels=torch.tensor(labels, dtype=torch.long),
+        labels=labels,
         split=split,
         timesteps=timesteps,
-        source=source,
+        source=kind,
     )

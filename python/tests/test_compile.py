@@ -58,6 +58,17 @@ class TestCompileArtifactStructure:
         a = json.loads(p.read_text())
         assert a["format_version"] == "m2-draft"
 
+    def test_thrindex_version_is_the_package_version(self, tmp_path: Path) -> None:
+        """The compiler crate version is what artifacts record; it must not drift."""
+        _require_core()
+        import thrindex
+
+        m = _tiny_model()
+        p = tmp_path / "model.thx"
+        compile_model(m, p)
+        a = json.loads(p.read_text())
+        assert a["thrindex_version"] == thrindex.__version__
+
     def test_target_sim(self, tmp_path: Path) -> None:
         _require_core()
         m = _tiny_model()

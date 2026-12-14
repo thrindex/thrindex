@@ -14,11 +14,11 @@ use crate::error::ArtifactError;
 pub struct ResourceSummary {
     /// Total number of layers.
     pub layer_count: usize,
-    /// Sum of LIF output neuron counts, derived from preceding Dense/Conv2d
-    /// layer `out_features` / `out_channels`.
+    /// Neurons in every neuron layer (`lif`, and `neuron` including readouts),
+    /// derived from the preceding Dense/Conv2d `out_features` / `out_channels`.
     pub lif_neuron_count: usize,
-    /// Total number of trainable weights (Dense + Conv2d weight tensors),
-    /// not including biases.
+    /// Total number of trainable weights (Dense and Conv2d weight tensors, and
+    /// recurrent weight matrices), not including biases.
     pub total_weight_count: usize,
     /// Whether any Dense layer carries axonal delays (ADR-0009).
     pub has_delays: bool,
@@ -148,6 +148,11 @@ fn derive(layers: &[serde_json::Value]) -> ResourceSummary {
             }
             "lif" => {
                 lif_neuron_count += last_output;
+            }
+            "neuron" => {
+                lif_neuron_count += last_output;
+                let size = v["recurrent_size"].as_u64().unwrap_or(0) as usize;
+                total_weight_count += size * size;
             }
             "conv2d" => {
                 let in_ch = v["in_channels"].as_u64().unwrap_or(0) as usize;

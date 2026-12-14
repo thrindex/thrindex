@@ -1,4 +1,4 @@
-//! Snapshot tests for §30-format compiler error messages (E0101–E0109).
+//! Snapshot tests for §30-format compiler error messages (E0101–E0110).
 //!
 //! Run `cargo insta review` after any intentional message change.
 
@@ -68,6 +68,17 @@ fn e0106_dimension_mismatch() {
     assert_snapshot!("e0106_dimension_mismatch", err.to_string());
 }
 
+// ── E0110 — invalid neuron ─────────────────────────────────────────────────────
+
+#[test]
+fn e0110_readout_not_last() {
+    let readout = r#"{"type":"neuron","tau_mem":10.0,"tau_syn":null,"synapse":"exponential","spiking":false,"threshold":null,"reset":null,"tau_adapt":null,"adapt":0.0,"recurrent":null}"#;
+    let lif = r#"{"type":"lif","tau_mem":10.0,"tau_syn":null,"threshold":1.0,"reset":"subtract"}"#;
+    let ir = format!(r#"{{"dt_ms":1.0,"layers":[{readout},{lif}]}}"#);
+    let err = compile(&ir, "sim").unwrap_err();
+    assert_snapshot!("e0110_readout_not_last", err.to_string());
+}
+
 // ── Unknown target ─────────────────────────────────────────────────────────────
 
 #[test]
@@ -98,6 +109,11 @@ fn compile_dense_lif_succeeds() {
     // Verify the artifact has the expected fields.
     let artifact: serde_json::Value = serde_json::from_str(&report.thx_json).unwrap();
     assert_eq!(artifact["format_version"], "m2-draft");
+    assert_eq!(
+        artifact["thrindex_version"],
+        env!("CARGO_PKG_VERSION"),
+        "artifacts must record the package version that sealed them"
+    );
     assert_eq!(artifact["target"], "sim");
     assert_eq!(artifact["metadata"]["dt_ms"], 1.0);
     assert_eq!(artifact["model"]["resource_report"]["input_shape"], 2);

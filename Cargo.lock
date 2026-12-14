@@ -744,7 +744,7 @@ dependencies = [
 
 [[package]]
 name = "thrindex-artifact"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "approx",
  "base64",
@@ -776,7 +776,7 @@ dependencies = [
 
 [[package]]
 name = "thrindex-compiler"
-version = "0.3.0"
+version = "0.7.0"
 dependencies = [
  "base64",
  "crc32fast",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "thrindex-py"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "pyo3",
  "thrindex-compiler",
@@ -816,7 +816,7 @@ dependencies = [
 
 [[package]]
 name = "thrindex-sim"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "approx",
  "base64",

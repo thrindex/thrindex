@@ -13,7 +13,7 @@ path = "src/main.rs"
 # Justification (§12): argument parsing for the CLI binary.
 clap = { version = "4", features = ["derive"] }
 # Justification (§12): all simulation logic; CLI is a thin presentation layer.
-thrindex-sim = { path = "../thrindex-sim", version = "0.2.0" }
+thrindex-sim = { path = "../thrindex-sim", version = "0.3.0" }
 # Justification (§12): fixture JSON loading in `thrindex bench`.
 serde_json = "1"
 # Justification (§12): conformance harness for `thrindex bench --conformance`.

@@ -32,7 +32,7 @@ Usage
     # Full 50-epoch run (run on your machine; do NOT run in CI)
     python python/examples/mnist_lif.py --epochs 50 --data-dir /tmp/mnist
 
-    # Quick smoke test (1 epoch, synthetic data)
+    # Quick smoke test (2 epochs, synthetic data)
     python python/examples/mnist_lif.py --smoke-test
 """
 
@@ -50,7 +50,7 @@ import thrindex.snn as snn
 import torch
 import torch.nn as nn
 from thrindex.encoders import rate
-from thrindex.train import rate_loss
+from thrindex.train import count_correct, rate_loss
 
 # ── Architecture ───────────────────────────────────────────────────────────────
 
@@ -99,7 +99,7 @@ def train_one_epoch(
 ) -> float:
     model.train()
     total_loss = 0.0
-    n_batches = 0
+    seen = 0
     for batch_idx, (images, labels) in enumerate(loader):
         images = images.to(device)
         labels = labels.to(device)
@@ -114,10 +114,12 @@ def train_one_epoch(
         loss.backward()
         optimizer.step()
 
-        total_loss += loss.item()
-        n_batches += 1
+        # Same reduction as the desktop app: each sample counts once.
+        samples = int(labels.shape[0])
+        total_loss += float(loss.detach()) * samples
+        seen += samples
 
-    return total_loss / n_batches
+    return total_loss / seen
 
 
 @torch.no_grad()
@@ -138,9 +140,7 @@ def evaluate(
         spikes_in = _encode(x_flat, device, enc_seed + batch_idx)
         spk_out = model(spikes_in)  # [T, B, 10]
 
-        mean_rates = spk_out.mean(dim=0)  # [B, 10]
-        preds = mean_rates.argmax(dim=1)
-        correct += (preds == labels).sum().item()
+        correct += count_correct(spk_out, labels)
         total += labels.size(0)
 
     return correct / total
@@ -150,13 +150,18 @@ def evaluate(
 
 
 def run_smoke_test(device: torch.device) -> None:
-    """CI smoke test: 1 epoch on synthetic MNIST-shaped data.
+    """Smoke test: 2 epochs of the benchmark model on synthetic MNIST-shaped data.
+
+    The rows are sorted by class, so batches are drawn in a seeded shuffled
+    order. Unshuffled, every batch is one class and the last batch is a class
+    the model has not seen yet, so its loss says nothing about learning.
 
     Asserts:
-    1. Loss decreases from first to last batch.
-    2. Training accuracy > chance (> 10%) after 1 epoch.
+    1. The mean loss of the second epoch is below the first.
+    2. More samples are correct than chance (a silent output is never correct).
     """
-    print("Running CI smoke test (synthetic data, 1 epoch)…")
+    epochs = 2
+    print(f"Running smoke test (synthetic data, {epochs} epochs)…")
     torch.manual_seed(0)
 
     n_classes = 10
@@ -175,41 +180,48 @@ def run_smoke_test(device: torch.device) -> None:
     optimizer = torch.optim.Adam(model.parameters(), lr=5e-4)
 
     batch_size = 10
-    batch_losses: list[float] = []
+    order_gen = torch.Generator().manual_seed(0)
+    epoch_losses: list[float] = []
 
-    for i in range(0, n_train, batch_size):
-        x_batch = x_data[i : i + batch_size]
-        y_batch = y[i : i + batch_size]
-        spikes_in = _encode(x_batch, device, i)
+    for epoch in range(epochs):
+        order = torch.randperm(n_train, generator=order_gen).to(device)
+        total = 0.0
+        for i in range(0, n_train, batch_size):
+            index = order[i : i + batch_size]
+            spikes_in = _encode(x_data[index], device, epoch * n_train + i)
 
-        optimizer.zero_grad()
-        spk_out = model(spikes_in)
-        loss = rate_loss(spk_out, y_batch)
-        loss.backward()
-        optimizer.step()
-        batch_losses.append(float(loss.item()))
+            optimizer.zero_grad()
+            spk_out = model(spikes_in)
+            loss = rate_loss(spk_out, y[index])
+            loss.backward()
+            optimizer.step()
+            total += float(loss.detach()) * int(index.shape[0])
+        epoch_losses.append(total / n_train)
 
-    # Assertion 1: loss decreases
-    if batch_losses[-1] >= batch_losses[0]:
+    # Assertion 1: the mean loss decreases from the first epoch to the last
+    if epoch_losses[-1] >= epoch_losses[0]:
         print(
-            f"  FAIL: loss did not decrease "
-            f"(first={batch_losses[0]:.4f}, last={batch_losses[-1]:.4f})",
+            f"  FAIL: mean loss did not decrease "
+            f"(epoch 1={epoch_losses[0]:.4f}, epoch {epochs}={epoch_losses[-1]:.4f})",
             file=sys.stderr,
         )
         sys.exit(1)
-    print(f"  ✓ Loss decreased: {batch_losses[0]:.4f} → {batch_losses[-1]:.4f}")
+    print(f"  ✓ Mean loss decreased: {epoch_losses[0]:.4f} → {epoch_losses[-1]:.4f}")
 
     # Assertion 2: training accuracy > chance
     with torch.no_grad():
         spikes_in = _encode(x_data, device, 12345)
         spk_out = model(spikes_in)
-        preds = spk_out.mean(0).argmax(1)
-        acc = float((preds == y).float().mean().item())
+        correct = count_correct(spk_out, y)
 
-    if acc <= 0.10:
-        print(f"  FAIL: training accuracy {acc:.3f} ≤ chance (10%)", file=sys.stderr)
+    chance = n_train // n_classes
+    if correct <= chance:
+        print(
+            f"  FAIL: {correct} of {n_train} correct, chance is {chance}",
+            file=sys.stderr,
+        )
         sys.exit(1)
-    print(f"  ✓ Training accuracy: {acc:.3f} > chance (10%)")
+    print(f"  ✓ Training accuracy: {correct / n_train:.3f} > chance (10%)")
     print("Smoke test PASSED.")
 
 
@@ -310,7 +322,7 @@ def main() -> None:
     parser.add_argument("--results-out", type=str, default="",
                         help="Path to write JSON results (for docs/validation.md)")
     parser.add_argument("--smoke-test", action="store_true",
-                        help="Run CI smoke test on synthetic data instead of full training")
+                        help="Run the smoke test on synthetic data instead of full training")
     args = parser.parse_args()
 
     if torch.cuda.is_available():

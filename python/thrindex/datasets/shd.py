@@ -19,9 +19,15 @@ from thrindex.datasets.types import SpikeDataset
 
 __all__ = ["bin_shd_units", "load_shd"]
 
+# The publisher's current paths; the old /datasets/shd_*.h5.gz URLs redirect here.
 _URLS = {
-    "train": "https://zenkelab.org/datasets/shd_train.h5.gz",
-    "test": "https://zenkelab.org/datasets/shd_test.h5.gz",
+    "train": "https://zenkelab.org/datasets/shd/shd_train.h5.gz",
+    "test": "https://zenkelab.org/datasets/shd/shd_test.h5.gz",
+}
+# The publisher's md5sums.txt, for the .h5.gz files.
+SHD_MD5 = {
+    "train": "d47c9825dee33347913e8ce0f2be08b0",
+    "test": "3062a80ec0c5719404d5b02e166543b1",
 }
 _N_UNITS = 700
 _MAX_TIME_S = 1.4

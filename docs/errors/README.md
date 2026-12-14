@@ -22,8 +22,9 @@ Rules:
 | E0009 | Artifact CRC32 integrity failure | `thrindex-sim` |
 | E0010 | Input dimension mismatch | `thrindex-sim` |
 | E0011 | Spatial layer cannot be executed | `thrindex-sim` |
+| E0012 | Artifact `model` differs from the sealed `model_canonical` | `thrindex-sim` |
 
-## M3 codes (E0101 – E0109)
+## M3 codes (E0101 – E0110)
 
 | Code | Summary | Source | Pass |
 |------|---------|--------|------|
@@ -36,6 +37,7 @@ Rules:
 | E0107 | LIF `reset` string is not recognized (validated in validate pass, not serde) | `thrindex-compiler` | validate |
 | E0108 | Graph IR JSON parse error | `thrindex-compiler` | capture |
 | E0109 | Dense delay array length does not match `in_features × out_features` | `thrindex-compiler` | validate |
+| E0110 | A neuron layer's parameters do not describe a valid neuron | `thrindex-compiler` | validate / lower |
 
 ## M4 codes (E0201 – E0209)
 

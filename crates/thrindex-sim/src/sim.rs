@@ -12,7 +12,7 @@
 use rayon::prelude::*;
 
 use crate::error::SimError;
-use crate::lif::{LifState, step as lif_step};
+use crate::lif::{LifState, advance as lif_advance};
 use crate::model::{DenseLayer, ResolvedLayer, ResolvedModel};
 use crate::raster::SpikeRaster;
 use crate::spatial::{self, Activation};
@@ -38,14 +38,27 @@ pub struct SimOutput {
 pub struct SimStats {
     /// Total number of spikes fired across all samples, timesteps, and neurons.
     pub total_spikes: u64,
-    /// Total synaptic operations (`pre_spikes` × `post_neurons`, summed over layers).
+    /// Total synaptic operations: one per connection for every nonzero input, summed over layers.
     pub synaptic_ops: u64,
     /// Wall-clock time of the simulation in seconds.
     pub wall_secs: f64,
 }
 
+/// Membrane potential of one neuron layer over a sample: `[timesteps][neurons]`,
+/// the value before reset (the potential the threshold was compared with).
+pub type MembraneTrace = Vec<Vec<f32>>;
+
+/// Output of [`run_recorded`]: the [`SimOutput`] of [`run`] plus membrane traces.
+#[derive(Debug, Clone)]
+pub struct RecordedOutput {
+    /// Identical to what [`run`] returns for the same inputs.
+    pub output: SimOutput,
+    /// Per sample, `(layer index, trace)` for every neuron layer, in layer order.
+    pub membrane: Vec<Vec<(usize, MembraneTrace)>>,
+}
+
 /// Internal alias to keep complex-type clippy lint quiet.
-type SampleResult = (Vec<Vec<f32>>, SimStats);
+type SampleResult = (Vec<Vec<f32>>, SimStats, Vec<(usize, MembraneTrace)>);
 
 /// Run the simulator on a batch of input spike trains.
 ///
@@ -69,10 +82,38 @@ pub fn run(
     inputs: &[Vec<Vec<f32>>],
     config: &SimConfig,
 ) -> Result<SimOutput, SimError> {
+    Ok(run_batch(model, inputs, config, false)?.output)
+}
+
+/// [`run`], also returning each neuron layer's membrane potential at every timestep.
+///
+/// The spikes and statistics are identical to [`run`]'s. Recording costs one
+/// `f32` per neuron per timestep per sample.
+///
+/// # Errors
+///
+/// The same as [`run`].
+pub fn run_recorded(
+    model: &ResolvedModel,
+    inputs: &[Vec<Vec<f32>>],
+    config: &SimConfig,
+) -> Result<RecordedOutput, SimError> {
+    run_batch(model, inputs, config, true)
+}
+
+fn run_batch(
+    model: &ResolvedModel,
+    inputs: &[Vec<Vec<f32>>],
+    config: &SimConfig,
+    record: bool,
+) -> Result<RecordedOutput, SimError> {
     if inputs.is_empty() {
-        return Ok(SimOutput {
-            spikes: vec![],
-            stats: SimStats::default(),
+        return Ok(RecordedOutput {
+            output: SimOutput {
+                spikes: vec![],
+                stats: SimStats::default(),
+            },
+            membrane: vec![],
         });
     }
 
@@ -100,34 +141,45 @@ pub fn run(
     let results: Vec<Result<SampleResult, SimError>> = pool.install(|| {
         inputs
             .par_iter()
-            .map(|sample| run_one_sample(model, sample))
+            .map(|sample| run_one_sample(model, sample, record))
             .collect()
     });
 
     // Collect results, propagating the first error.
     let mut all_spikes = Vec::with_capacity(inputs.len());
+    let mut membrane = Vec::with_capacity(if record { inputs.len() } else { 0 });
     let mut agg = SimStats::default();
     for res in results {
-        let (spikes, sample_stats) = res?;
+        let (spikes, sample_stats, traces) = res?;
         agg.total_spikes += sample_stats.total_spikes;
         agg.synaptic_ops += sample_stats.synaptic_ops;
         all_spikes.push(spikes);
+        if record {
+            membrane.push(traces);
+        }
     }
     agg.wall_secs = start.elapsed().as_secs_f64();
 
-    Ok(SimOutput {
-        spikes: all_spikes,
-        stats: agg,
+    Ok(RecordedOutput {
+        output: SimOutput {
+            spikes: all_spikes,
+            stats: agg,
+        },
+        membrane,
     })
 }
 
 // ── Per-sample execution ──────────────────────────────────────────────────────
 
 /// Run one input sample through the full model, one timestep at a time.
-fn run_one_sample(model: &ResolvedModel, input: &[Vec<f32>]) -> Result<SampleResult, SimError> {
+fn run_one_sample(
+    model: &ResolvedModel,
+    input: &[Vec<f32>],
+    record: bool,
+) -> Result<SampleResult, SimError> {
     let t_steps = input.len();
     if t_steps == 0 {
-        return Ok((vec![], SimStats::default()));
+        return Ok((vec![], SimStats::default(), vec![]));
     }
 
     // Allocate LIF states lazily (first timestep determines neuron count).
@@ -135,6 +187,18 @@ fn run_one_sample(model: &ResolvedModel, input: &[Vec<f32>]) -> Result<SampleRes
     let mut delay_lines: Vec<Option<DelayLine>> = vec![None; model.layers.len()];
     let mut output_frames: Vec<Vec<f32>> = Vec::with_capacity(t_steps);
     let mut sample_stats = SimStats::default();
+    let mut traces: Vec<(usize, MembraneTrace)> = if record {
+        model
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| matches!(layer, ResolvedLayer::Lif(_)))
+            .map(|(i, _)| (i, Vec::with_capacity(t_steps)))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let mut step_trace: Vec<f32> = Vec::new();
 
     for frame in input {
         let mut act = Activation::flat(frame.clone());
@@ -163,15 +227,33 @@ fn run_one_sample(model: &ResolvedModel, input: &[Vec<f32>]) -> Result<SampleRes
                     act = spatial::flatten(&act, flat, i)?;
                 }
                 ResolvedLayer::Lif(lif) => {
+                    if let Some(recurrent) = &lif.recurrent
+                        && recurrent.size != act.values.len()
+                    {
+                        return Err(SimError::DimensionMismatch {
+                            layer_idx: i,
+                            prev_idx: i.saturating_sub(1),
+                            expected: recurrent.size,
+                            got: act.values.len(),
+                        });
+                    }
                     if lif_states[i].is_none() {
-                        lif_states[i] =
-                            Some(LifState::zeros(act.values.len(), lif.alpha_syn.is_some()));
+                        lif_states[i] = Some(LifState::for_layer(act.values.len(), lif));
                     }
                     let lif_state = lif_states[i].as_mut().expect("just initialised");
-                    let spikes = lif_step(&act.values, lif_state, lif);
-                    let spk_count = spikes.iter().filter(|&&v| v > 0.5).count() as u64;
-                    sample_stats.total_spikes += spk_count;
-                    act.values = spikes;
+                    let trace = if record { Some(&mut step_trace) } else { None };
+                    let (out, recurrent_ops) = lif_advance(&act.values, lif_state, lif, trace);
+                    sample_stats.synaptic_ops += recurrent_ops;
+                    if lif.spiking {
+                        let spk_count = out.iter().filter(|&&v| v > 0.5).count() as u64;
+                        sample_stats.total_spikes += spk_count;
+                    }
+                    if record
+                        && let Some((_, layer_trace)) = traces.iter_mut().find(|(idx, _)| *idx == i)
+                    {
+                        layer_trace.push(std::mem::take(&mut step_trace));
+                    }
+                    act.values = out;
                 }
             }
         }
@@ -181,7 +263,7 @@ fn run_one_sample(model: &ResolvedModel, input: &[Vec<f32>]) -> Result<SampleRes
         output_frames.push(act.values);
     }
 
-    Ok((output_frames, sample_stats))
+    Ok((output_frames, sample_stats, traces))
 }
 
 // ── Layer kernels ─────────────────────────────────────────────────────────────
@@ -189,7 +271,8 @@ fn run_one_sample(model: &ResolvedModel, input: &[Vec<f32>]) -> Result<SampleRes
 /// Dense (fully-connected) forward pass.
 ///
 /// Returns `(output, synaptic_ops_count)`.
-/// ops = number of multiply-accumulate operations = `spikes_in` × `out_features`.
+/// ops = nonzero inputs × `out_features`: one weighted update per connection
+/// for every nonzero input, whatever its value (a spike, a count, a graded value).
 fn dense_forward(x: &[f32], layer: &DenseLayer) -> (Vec<f32>, u64) {
     let m = layer.out_features;
     let n = layer.in_features;
@@ -198,9 +281,9 @@ fn dense_forward(x: &[f32], layer: &DenseLayer) -> (Vec<f32>, u64) {
         None => vec![0.0f32; m],
     };
 
-    // Count pre-synaptic spikes for energy model.
-    let spike_count = x.iter().filter(|&&v| v > 0.5).count() as u64;
-    let ops = spike_count * m as u64;
+    // A zero input triggers no update; any other value triggers one per connection.
+    let active = x.iter().filter(|&&v| v != 0.0).count() as u64;
+    let ops = active * m as u64;
 
     for (i, row) in out.iter_mut().enumerate() {
         let w_row = &layer.weights[i * n..(i + 1) * n];
@@ -271,7 +354,7 @@ fn dense_delayed(
         for (j, (&weight, &delay)) in w_row.iter().zip(d_row.iter()).enumerate() {
             let sample = line.read(delay, j);
             acc += weight * sample;
-            if sample > 0.5 {
+            if sample != 0.0 {
                 ops += 1;
             }
         }
@@ -313,10 +396,42 @@ fn first_input_dim(model: &ResolvedModel) -> Option<usize> {
 
 // ── Render the §29 transcript ─────────────────────────────────────────────────
 
+/// Caller-supplied energy model for the transcript.
+///
+/// There is no default coefficient. Synaptic ops are always printed; energy is
+/// printed only when the caller provides a positive pJ/syn-op and a non-empty
+/// source. Both are required so a figure can be traced.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnergyModel {
+    /// Energy per synaptic operation, in picojoules.
+    pub pj_per_syn_op: f64,
+    /// Citation or provenance for `pj_per_syn_op` (required, non-empty).
+    pub source: String,
+}
+
+impl EnergyModel {
+    /// Build a model when both value and source are usable; otherwise `None`.
+    #[must_use]
+    pub fn checked(pj_per_syn_op: f64, source: impl Into<String>) -> Option<Self> {
+        let source = source.into();
+        let trimmed = source.trim();
+        if !(pj_per_syn_op.is_finite() && pj_per_syn_op > 0.0) || trimmed.is_empty() {
+            return None;
+        }
+        Some(Self {
+            pj_per_syn_op,
+            source: trimmed.to_string(),
+        })
+    }
+}
+
 /// Render a §29-format transcript string from a simulation result.
 ///
 /// This function lives in the library so the Rust CLI and the Python CLI wrapper
 /// both call the same rendering code — one implementation, two callers.
+///
+/// `energy` is optional. Without it, the transcript reports synaptic ops only —
+/// never an unsourced energy figure.
 #[must_use]
 pub fn render_transcript(
     model: &ResolvedModel,
@@ -324,6 +439,7 @@ pub fn render_transcript(
     raster: &SpikeRaster,
     seed: Option<u64>,
     version: &str,
+    energy: Option<&EnergyModel>,
 ) -> String {
     use std::fmt::Write as _;
 
@@ -348,32 +464,56 @@ pub fn render_transcript(
     .ok();
     writeln!(s, "{sep}").ok();
 
-    // Prediction from mean firing rate.
-    if let Some((pred_class, rate_score)) = raster.top_prediction() {
+    // A readout's output is its membrane potential, not spikes.
+    let readout = matches!(model.layers.last(), Some(ResolvedLayer::Lif(l)) if !l.spiking);
+    let score_name = if readout {
+        "mean membrane"
+    } else {
+        "rate score"
+    };
+
+    // Prediction from the mean output over time (absent when the output is silent).
+    if let Some((pred_class, score)) = raster.top_prediction() {
         writeln!(
             s,
-            " prediction:  class {pred_class}  —  rate score {rate_score:.3}"
+            " prediction:  class {pred_class}  —  {score_name} {score:.3}"
         )
         .ok();
+    } else if raster.frames.first().is_some_and(|frame| !frame.is_empty()) {
+        let why = if readout {
+            "zero membrane"
+        } else {
+            "silent output"
+        };
+        writeln!(s, " prediction:  (none — {why})").ok();
     }
     writeln!(s, "{sep}").ok();
 
     // Spike stats.
-    let out_rate = raster.output_spike_rate();
-    writeln!(s, " output spike rate:   {:.1}%", out_rate * 100.0).ok();
+    if readout {
+        writeln!(
+            s,
+            " output:              membrane potential (non-spiking readout)"
+        )
+        .ok();
+    } else {
+        let out_rate = raster.output_spike_rate();
+        writeln!(s, " output spike rate:   {:.1}%", out_rate * 100.0).ok();
+    }
 
-    // Energy estimate (correction 6 format).
-    let coefficient_pj: f64 = 0.5;
-    // Cast is intentional: u64 to f64 may lose precision for very large counts,
-    // but this is an estimate — precision loss is acceptable.
-    #[allow(clippy::cast_precision_loss)]
-    let energy_nj = output.stats.synaptic_ops as f64 * coefficient_pj * 1e-3;
     writeln!(s, " synaptic ops:        {}", output.stats.synaptic_ops).ok();
-    writeln!(
-        s,
-        " modeled energy:      {energy_nj:.2} nJ  (coefficient: {coefficient_pj} pJ/syn-op — see docs/energy.md)",
-    )
-    .ok();
+    if let Some(model) = energy {
+        // Cast is intentional: u64 to f64 may lose precision for very large counts,
+        // but this is an estimate — precision loss is acceptable.
+        #[allow(clippy::cast_precision_loss)]
+        let energy_nj = output.stats.synaptic_ops as f64 * model.pj_per_syn_op * 1e-3;
+        writeln!(
+            s,
+            " modeled energy:      {energy_nj:.2} nJ  ({:.4} pJ/syn-op; source: {} — modelled, not measured)",
+            model.pj_per_syn_op, model.source,
+        )
+        .ok();
+    }
     writeln!(s, " sim wall time:       {:.3}s", output.stats.wall_secs).ok();
     writeln!(s, "{border}").ok();
 
@@ -387,11 +527,7 @@ fn model_summary(model: &ResolvedModel) -> String {
         .iter()
         .map(|l| match l {
             ResolvedLayer::Dense(d) => format!("Dense({}→{})", d.in_features, d.out_features),
-            ResolvedLayer::Lif(lif) => {
-                // tau_mem = -1.0 / ln(alpha)  (inverse of ADR-0005 formula)
-                let tau = -1.0_f64 / f64::from(lif.alpha).ln();
-                format!("LIF(τ={tau:.0}ms)")
-            }
+            ResolvedLayer::Lif(lif) => neuron_summary(lif),
             ResolvedLayer::Conv2d(c) => {
                 format!(
                     "Conv2d({}→{},{}x{})",
@@ -402,6 +538,33 @@ fn model_summary(model: &ResolvedModel) -> String {
         })
         .collect::<Vec<_>>()
         .join(" → ")
+}
+
+/// `LIF(τ=20ms)`, `IF`, `ALIF(τ=20ms)`, `LI(τ=10ms)`, with `, α-syn` and `, recurrent` when set.
+fn neuron_summary(lif: &crate::model::LifLayer) -> String {
+    let name = match (lif.spiking, lif.adaptation.is_some(), lif.alpha >= 1.0) {
+        (false, ..) => "LI",
+        (true, true, _) => "ALIF",
+        (true, false, true) => "IF",
+        (true, false, false) => "LIF",
+    };
+    let mut parts = Vec::new();
+    if lif.alpha < 1.0 {
+        // tau_mem = -1.0 / ln(alpha)  (inverse of ADR-0005 formula)
+        let tau = -1.0_f64 / f64::from(lif.alpha).ln();
+        parts.push(format!("τ={tau:.0}ms"));
+    }
+    if lif.alpha_syn_scale.is_some() {
+        parts.push("α-syn".to_string());
+    }
+    if lif.recurrent.is_some() {
+        parts.push("recurrent".to_string());
+    }
+    if parts.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}({})", parts.join(", "))
+    }
 }
 
 #[cfg(test)]
@@ -425,12 +588,7 @@ mod tests {
                     bias: None,
                     delays: None,
                 }),
-                ResolvedLayer::Lif(LifLayer {
-                    threshold: 1.0,
-                    alpha: 0.9_f32,
-                    alpha_syn: None,
-                    reset: ResetMode::Subtract,
-                }),
+                ResolvedLayer::Lif(LifLayer::plain(1.0, 0.9_f32, None, ResetMode::Subtract)),
             ],
         }
     }
@@ -561,6 +719,22 @@ mod tests {
         assert_eq!(out.stats.synaptic_ops, 160);
     }
 
+    #[test]
+    fn synaptic_ops_count_every_nonzero_input_once() {
+        // Four inputs → Dense(4→4). Per timestep: a binary spike, a count of 3,
+        // a graded 0.3 and a zero. Three nonzero inputs × 4 connections = 12 ops,
+        // over 10 timesteps = 120. A count of 3 is one update carrying 3.
+        let model = tiny_dense_lif_model();
+        let input: Vec<Vec<f32>> = (0..10).map(|_| vec![1.0, 3.0, 0.3, 0.0]).collect();
+        let out = run(
+            &model,
+            std::slice::from_ref(&input),
+            &SimConfig { threads: 1 },
+        )
+        .unwrap();
+        assert_eq!(out.stats.synaptic_ops, 120);
+    }
+
     // ── §29 transcript snapshot ────────────────────────────────────────────────
     //
     // `render_transcript` is the SINGLE source of the §29 format.  Both the Rust
@@ -583,6 +757,8 @@ mod tests {
             Some(0),
             // Pin to "test" so the snapshot is not tied to a specific semver string.
             "test",
+            // No energy model — ops only. Callers that want energy must pass one.
+            None,
         );
         // Redact the wall-time line — it is a real timer and varies between runs.
         let redacted: String = transcript

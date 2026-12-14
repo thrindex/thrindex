@@ -42,8 +42,8 @@ def _parse_first_in_features(artifact_path: str) -> int:
 def _load_input_file(path: str) -> list[list[list[float]]]:
     """Load spike input from a JSON file or stdin (path == "-").
 
-    Expected format: a 3-D JSON array of shape [batch, T, n_features] where
-    every value is 0.0 or 1.0.
+    Expected format: a 3-D JSON array of shape [batch, T, n_features]. A value
+    is a spike (1.0), a spike count, or a graded value; 0.0 means no input.
 
     Parameters
     ----------
@@ -167,6 +167,28 @@ def _gen_demo_input(n_features: int, t_steps: int, seed: int) -> list[list[list[
     return [frames]  # batch of 1
 
 
+def _positive_pj(raw: str) -> float:
+    import argparse
+    import math
+
+    try:
+        value = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{raw!r} is not a number") from None
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError(f"{raw} must be a finite number greater than 0")
+    return value
+
+
+def _non_empty_source(raw: str) -> str:
+    import argparse
+
+    trimmed = raw.strip()
+    if not trimmed:
+        raise argparse.ArgumentTypeError("the energy source must not be empty")
+    return trimmed
+
+
 def _cmd_run(argv: list[str]) -> None:
     import argparse
 
@@ -181,7 +203,8 @@ def _cmd_run(argv: list[str]) -> None:
         default=None,
         help=(
             "Path to a JSON spike input file, or '-' for stdin. "
-            "Format: 3-D array [batch, T, n_features] with values 0.0 or 1.0. "
+            "Format: 3-D array [batch, T, n_features]; 0.0 is no input, any other "
+            "value (a spike, a count, a graded value) is one input event. "
             "When omitted, a deterministic demo input is generated."
         ),
     )
@@ -197,7 +220,25 @@ def _cmd_run(argv: list[str]) -> None:
         default=0,
         help="Thread count (0 = all CPUs).",
     )
+    parser.add_argument(
+        "--pj-per-syn-op",
+        type=_positive_pj,
+        default=None,
+        help="Energy per synaptic operation in pJ. Requires --energy-source.",
+    )
+    parser.add_argument(
+        "--energy-source",
+        type=_non_empty_source,
+        default=None,
+        help="Provenance for --pj-per-syn-op (citation, process node, etc.).",
+    )
     args = parser.parse_args(argv)
+
+    if (args.pj_per_syn_op is None) != (args.energy_source is None):
+        parser.error(
+            "--pj-per-syn-op and --energy-source must both be set, or both omitted. "
+            "Without both, the transcript prints synaptic ops and no energy."
+        )
 
     # All computation in Rust (correction 3 / ARCHITECTURE.md layer law).
     try:
@@ -221,6 +262,8 @@ def _cmd_run(argv: list[str]) -> None:
         input_spikes,
         args.threads,
         args.seed,
+        args.pj_per_syn_op,
+        args.energy_source,
     )
     print(transcript, end="")
 

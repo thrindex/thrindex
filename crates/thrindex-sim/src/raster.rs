@@ -51,7 +51,8 @@ impl SpikeRaster {
     /// Return `(predicted_class, rate_score)` from the output layer's mean firing rates.
     ///
     /// `rate_score` is the mean rate of the winning class neuron.
-    /// Returns `None` if there are no output neurons.
+    /// Returns `None` if there are no output neurons, or if every output rate is
+    /// zero (silent sample — not a prediction of class 0).
     ///
     /// # Panics
     ///
@@ -80,6 +81,10 @@ impl SpikeRaster {
             .enumerate()
             .max_by(|(_, a), (_, b)| a.partial_cmp(b).expect("no NaN in rates"))
             .expect("n > 0");
+        // All-zero rates → argmax would pick class 0. That is not a prediction.
+        if best_rate == 0.0 {
+            return None;
+        }
         Some((best_class, best_rate))
     }
 }
@@ -113,5 +118,12 @@ mod tests {
         let (cls, rate) = raster.top_prediction().unwrap();
         assert_eq!(cls, 2);
         assert!((rate - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn top_prediction_silent_is_none() {
+        let frames = vec![vec![0.0f32; 4]; 5];
+        let raster = SpikeRaster::from_frames(frames, 8);
+        assert!(raster.top_prediction().is_none());
     }
 }

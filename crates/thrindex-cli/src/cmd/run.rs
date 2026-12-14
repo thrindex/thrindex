@@ -2,7 +2,7 @@
 
 use clap::Args;
 use thrindex_sim::{
-    SimConfig, model,
+    EnergyModel, SimConfig, model,
     raster::SpikeRaster,
     sim::{self, render_transcript},
 };
@@ -20,6 +20,35 @@ pub struct RunArgs {
     /// Number of threads.  0 = all CPUs.
     #[arg(long, default_value = "0")]
     pub threads: usize,
+
+    /// Energy per synaptic operation in pJ. Requires `--energy-source`.
+    /// Without both, the transcript prints synaptic ops and no energy.
+    #[arg(long, requires = "energy_source", value_parser = parse_pj_per_syn_op)]
+    pub pj_per_syn_op: Option<f64>,
+
+    /// Provenance for `--pj-per-syn-op` (citation, process node, etc.).
+    #[arg(long, requires = "pj_per_syn_op", value_parser = parse_energy_source)]
+    pub energy_source: Option<String>,
+}
+
+fn parse_pj_per_syn_op(raw: &str) -> Result<f64, String> {
+    let value: f64 = raw
+        .parse()
+        .map_err(|_| format!("{raw:?} is not a number"))?;
+    if value.is_finite() && value > 0.0 {
+        Ok(value)
+    } else {
+        Err(format!("{raw} must be a finite number greater than 0"))
+    }
+}
+
+fn parse_energy_source(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Err("the energy source must not be empty".into())
+    } else {
+        Ok(trimmed.to_string())
+    }
 }
 
 /// Execute `thrindex run`.  Returns the transcript string (for snapshot testing).
@@ -40,12 +69,18 @@ pub fn run(args: &RunArgs) -> Result<String, thrindex_sim::SimError> {
 
     let raster = SpikeRaster::from_frames(output.spikes[0].clone(), in_features);
 
+    let energy = match (&args.pj_per_syn_op, &args.energy_source) {
+        (Some(pj), Some(source)) => EnergyModel::checked(*pj, source.clone()),
+        _ => None,
+    };
+
     let transcript = render_transcript(
         &resolved,
         &output,
         &raster,
         Some(args.seed),
         env!("CARGO_PKG_VERSION"),
+        energy.as_ref(),
     );
 
     Ok(transcript)

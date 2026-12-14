@@ -1,9 +1,15 @@
 """CI smoke test for the MNIST LIF training pipeline.
 
 Correction 7: we do NOT run 50 epochs in CI.  This test uses synthetic
-MNIST-shaped data (no download), runs 1 epoch, and asserts:
-  1. Loss decreases from first to last batch.
-  2. Training accuracy exceeds chance (> 10%).
+MNIST-shaped data (no download) and asserts:
+  1. Loss decreases from the first batch.
+  2. The integer count of correct samples exceeds chance.
+
+After one epoch this net's output is silent on every sample, and after three
+only class 1 fires, which is exactly chance. A decoder that read a silent
+output as class 0 used to credit the 20 class-0 samples and pass both. Silent
+samples are now incorrect, so the test trains five epochs, where two classes
+fire and the count is twice chance.
 
 The test uses the same Dense(784→1000→10) + LIF pipeline as the full
 benchmark, but with threshold=0.5 and lr=5e-3 so that the output LIF
@@ -16,7 +22,7 @@ from __future__ import annotations
 import thrindex.snn as snn
 import torch
 from thrindex.encoders import rate
-from thrindex.train import rate_loss
+from thrindex.train import count_correct, rate_loss
 
 # Same two-layer Dense+LIF pipeline as the full benchmark; only the threshold
 # and learning rate differ (see module docstring).
@@ -36,7 +42,7 @@ def _build_smoke_model() -> snn.Sequential:
 
 
 def test_mnist_pipeline_smoke() -> None:
-    """1 epoch on synthetic MNIST-shaped data: loss decreases, accuracy > chance.
+    """Synthetic MNIST-shaped data: loss decreases, correct count beats chance.
 
     Structured synthetic data: each class c has its discriminative features in
     column band [c*78 : (c+1)*78] set high, making the task linearly separable
@@ -61,21 +67,23 @@ def test_mnist_pipeline_smoke() -> None:
     optimizer = torch.optim.Adam(model.parameters(), lr=5e-3)
 
     batch_losses: list[float] = []
-    for i in range(0, n_train, batch_size):
-        x_batch = x_data[i : i + batch_size]
-        y_batch = y[i : i + batch_size]
+    # Five epochs: fewer leave the output silent or firing for one class only.
+    for _epoch in range(5):
+        for i in range(0, n_train, batch_size):
+            x_batch = x_data[i : i + batch_size]
+            y_batch = y[i : i + batch_size]
 
-        # Explicit generator per batch — never touches global RNG.
-        gen = torch.Generator()
-        gen.manual_seed(i)
-        spikes_in = rate(x_batch, T=_T, generator=gen)
+            # Explicit generator per batch — never touches global RNG.
+            gen = torch.Generator()
+            gen.manual_seed(i)
+            spikes_in = rate(x_batch, T=_T, generator=gen)
 
-        optimizer.zero_grad()
-        spk_out = model(spikes_in)
-        loss = rate_loss(spk_out, y_batch)
-        loss.backward()  # type: ignore[no-untyped-call]
-        optimizer.step()  # type: ignore[no-untyped-call]
-        batch_losses.append(float(loss.item()))
+            optimizer.zero_grad()
+            spk_out = model(spikes_in)
+            loss = rate_loss(spk_out, y_batch)
+            loss.backward()  # type: ignore[no-untyped-call]
+            optimizer.step()  # type: ignore[no-untyped-call]
+            batch_losses.append(float(loss.item()))
 
     # 1. Loss must have decreased at some point during the epoch.
     assert min(batch_losses) < batch_losses[0], (
@@ -83,16 +91,17 @@ def test_mnist_pipeline_smoke() -> None:
         f"Full trace: {[f'{v:.4f}' for v in batch_losses]}"
     )
 
-    # 2. Training accuracy must exceed chance (10%).
+    # 2. Correct samples must exceed the chance count. A single predicted
+    # class on this balanced set is exactly chance, not above it.
     with torch.no_grad():
         gen_eval = torch.Generator()
         gen_eval.manual_seed(99999)
         spikes_in = rate(x_data, T=_T, generator=gen_eval)
         spk_out = model(spikes_in)
-        preds = spk_out.mean(0).argmax(1)
-        acc = float((preds == y).float().mean().item())
+        correct = count_correct(spk_out, y)
 
-    assert acc > 0.10, (
-        f"Training accuracy {acc:.3f} ≤ chance (10%) after 1 epoch — "
+    chance = n_train // n_classes
+    assert correct > chance, (
+        f"Correct samples {correct} of {n_train} do not exceed chance ({chance}) — "
         "check LIF dynamics or gradient flow."
     )

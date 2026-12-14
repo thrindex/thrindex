@@ -49,7 +49,7 @@ import torch.nn as nn
 
 import thrindex.snn as snn
 from thrindex.compile import compile_model
-from thrindex.train import rate_loss
+from thrindex.train import count_correct, rate_loss
 
 # ── Constants ──────────────────────────────────────────────────────────────────
 
@@ -134,7 +134,7 @@ def train_epoch(
 ) -> float:
     model.train()
     total_loss = 0.0
-    n_batches = 0
+    seen = 0
     idx = torch.randperm(len(labels))
     for start in range(0, len(labels), BATCH_SIZE):
         batch_idx = idx[start : start + BATCH_SIZE]
@@ -147,9 +147,11 @@ def train_epoch(
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
         optimizer.step()
-        total_loss += loss.item()
-        n_batches += 1
-    return total_loss / n_batches
+        # Same reduction as the desktop app: each sample counts once.
+        samples = int(y.shape[0])
+        total_loss += float(loss.detach()) * samples
+        seen += samples
+    return total_loss / seen
 
 
 def evaluate(
@@ -166,8 +168,7 @@ def evaluate(
             y = labels[start : start + BATCH_SIZE].to(device)
             x = x.permute(1, 0, 2)
             out = model(x)
-            pred = out.mean(0).argmax(1)
-            correct += (pred == y).sum().item()
+            correct += count_correct(out, y)
     return correct / len(labels)
 
 

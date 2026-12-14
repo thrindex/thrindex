@@ -130,11 +130,34 @@ class TestTranscriptFormat:
         t = self._get_transcript(cli_snap_setup["artifact"])
         assert "synaptic ops:" in t
 
-    def test_energy_line_no_vendor_name(self, cli_snap_setup: dict) -> None:  # type: ignore[type-arg]
-        """Energy line present; must not contain any specific chip/vendor name."""
+    def test_energy_omitted_without_caller_model(self, cli_snap_setup: dict) -> None:  # type: ignore[type-arg]
+        """No unsourced energy: ops only unless the caller supplies a model."""
         t = self._get_transcript(cli_snap_setup["artifact"])
+        assert "synaptic ops:" in t
+        assert "modeled energy:" not in t
+
+    def test_energy_line_no_vendor_name(self, cli_snap_setup: dict) -> None:  # type: ignore[type-arg]
+        """With a caller energy model, energy appears and stays vendor-neutral."""
+        from thrindex._cli import (
+            _gen_demo_input,  # type: ignore[reportPrivateUsage]
+            _parse_first_in_features,  # type: ignore[reportPrivateUsage]
+        )
+        from thrindex._core import run_sim  # type: ignore[import-untyped]
+
+        artifact = cli_snap_setup["artifact"]
+        n = _parse_first_in_features(artifact)
+        input_spikes = _gen_demo_input(n, 100, 0)
+        _, _, t = run_sim(
+            artifact,
+            input_spikes,
+            1,
+            0,
+            0.9,
+            "checked citation for the test",
+        )
         assert "modeled energy:" in t
         assert "pJ/syn-op" in t
+        assert "checked citation for the test" in t
         # Correction 6: vendor neutrality.
         for vendor_name in ("Intel", "BrainScaleS", "SpiNNaker", "Loihi", "Akida"):
             assert vendor_name not in t, (

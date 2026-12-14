@@ -139,4 +139,17 @@ pub enum SimError {
         reason: String,
         fix: String,
     },
+
+    /// E0012 — `model` does not match the sealed `metadata.model_canonical`.
+    ///
+    /// The CRC only covers `model_canonical`. Without this check, an edited
+    /// `model.layers` block would still load and run.
+    #[error(
+        "E0012: artifact model does not match the sealed model_canonical\n\
+         Why: the model block was changed after the artifact was sealed, or \
+         model_canonical was copied from a different file.\n\
+         Fix: recompile the model with thrindex; do not hand-edit a sealed .thx.\n\
+         Docs: https://docs.thrindex.com/errors/E0012"
+    )]
+    ModelSealMismatch,
 }

@@ -151,6 +151,7 @@ pub fn lower(model: &GraphModel, target: &str) -> Result<CompileReport, CompileE
                 continue;
             }
             GraphLayer::Lif(lif) => alphabetical_keys(lower_lif(lif, idx, target_dt)?),
+            GraphLayer::Neuron(neuron) => alphabetical_keys(lower_neuron(neuron, idx, target_dt)?),
             GraphLayer::Conv2d(conv) => alphabetical_keys(lower_conv2d(conv)),
             GraphLayer::Flatten(flatten) => alphabetical_keys(lower_flatten(flatten)),
         };
@@ -279,6 +280,84 @@ fn lower_lif(
         "alpha": alpha,
         "alpha_syn": alpha_syn,
         "reset": reset_str,
+    }))
+}
+
+/// Lower a validated [`GraphNeuron`](thrindex_ir::GraphNeuron).
+///
+/// A neuron the `"lif"` entry can describe — spiking, exponential or no
+/// synapse, no adaptation, no recurrence — is written as `"lif"` (alpha = 1
+/// for no leak), so older simulators read it.  Anything else is a `"neuron"`
+/// entry, which older simulators refuse instead of running a different model.
+fn lower_neuron(
+    neuron: &thrindex_ir::GraphNeuron,
+    layer_idx: usize,
+    target_dt: f64,
+) -> Result<Value, CompileError> {
+    let decay = |tau: Option<f64>, name: &str| -> Result<Option<f32>, CompileError> {
+        match tau {
+            None => Ok(None),
+            Some(tau) if tau > target_dt => Ok(Some((-target_dt / tau).exp() as f32)),
+            Some(tau) if name == "tau_mem" => Err(CompileError::TauMemTooSmall {
+                layer_idx,
+                tau_mem: tau,
+                effective_dt: target_dt,
+            }),
+            Some(tau) => Err(CompileError::InvalidNeuron {
+                layer_idx,
+                message: format!("{name}={tau} is not greater than the target dt={target_dt} ms"),
+                reason:
+                    "a time constant at or below the timestep loses all history within one step"
+                        .into(),
+                fix: format!("set {name} above {target_dt} ms"),
+            }),
+        }
+    };
+    let alpha = decay(neuron.tau_mem, "tau_mem")?.unwrap_or(1.0);
+    let alpha_syn = decay(neuron.tau_syn, "tau_syn")?;
+    let rho = decay(neuron.tau_adapt, "tau_adapt")?;
+    let alpha_synapse = neuron.synapse == "alpha";
+    let reset = neuron
+        .reset
+        .as_deref()
+        .map(|mode| match ResetMode::try_from(mode) {
+            Ok(ResetMode::Zero) => "zero",
+            // Validated already; Subtract and the unreachable error both map here.
+            _ => "subtract",
+        });
+
+    let plain = neuron.spiking && !alpha_synapse && rho.is_none() && neuron.recurrent.is_none();
+    if plain {
+        return Ok(serde_json::json!({
+            "type": "lif",
+            "threshold": neuron.threshold,
+            "alpha": alpha,
+            "alpha_syn": alpha_syn,
+            "reset": reset,
+        }));
+    }
+
+    // Peak-normalised alpha current: scale e·dt/tau_syn, so it peaks at 1 when t = tau_syn.
+    let alpha_syn_scale = if alpha_synapse {
+        neuron
+            .tau_syn
+            .map(|tau| (std::f64::consts::E * target_dt / tau) as f32)
+    } else {
+        None
+    };
+    Ok(serde_json::json!({
+        "type": "neuron",
+        "spiking": neuron.spiking,
+        "alpha": alpha,
+        "synapse": neuron.synapse,
+        "alpha_syn": alpha_syn,
+        "alpha_syn_scale": alpha_syn_scale,
+        "threshold": neuron.threshold,
+        "reset": reset,
+        "rho": rho,
+        "adapt": neuron.adapt,
+        "recurrent_size": neuron.recurrent.as_ref().map(|r| r.size),
+        "recurrent_weights_b64": neuron.recurrent.as_ref().map(|r| r.weights_b64.clone()),
     }))
 }
 

@@ -138,14 +138,70 @@ pub struct DenseLayer {
     pub delays: Option<Vec<u16>>,
 }
 
+/// A neuron layer: the plain LIF of a `"lif"` entry, or any `"neuron"` entry.
+///
+/// All constants are read from the artifact; the simulator never calls `exp`.
 #[derive(Debug, Clone)]
 pub struct LifLayer {
+    /// Firing threshold. Unused by a readout.
     pub threshold: f32,
-    /// Leak coefficient — read directly from artifact; never recomputed.
+    /// Leak coefficient — read directly from artifact; never recomputed. `1.0` = no leak.
     pub alpha: f32,
     /// Optional synaptic leak coefficient.
     pub alpha_syn: Option<f32>,
+    /// Reset after a spike. Unused by a readout.
     pub reset: ResetMode,
+    /// `Some(e·dt/tau_syn)` for an alpha-shaped synaptic current; `None` for exponential.
+    pub alpha_syn_scale: Option<f32>,
+    /// Adaptive threshold, or `None`.
+    pub adaptation: Option<Adaptation>,
+    /// Recurrent weights, or `None`.
+    pub recurrent: Option<Recurrent>,
+    /// `false` for a non-spiking readout: the output is the membrane potential.
+    pub spiking: bool,
+}
+
+impl LifLayer {
+    /// The original LIF: no alpha synapse, adaptation, or recurrence; spiking.
+    #[must_use]
+    pub fn plain(threshold: f32, alpha: f32, alpha_syn: Option<f32>, reset: ResetMode) -> Self {
+        Self {
+            threshold,
+            alpha,
+            alpha_syn,
+            reset,
+            alpha_syn_scale: None,
+            adaptation: None,
+            recurrent: None,
+            spiking: true,
+        }
+    }
+
+    /// True when the layer is the original LIF, which the kernel's fast path runs.
+    #[must_use]
+    pub fn is_plain(&self) -> bool {
+        self.spiking
+            && self.alpha_syn_scale.is_none()
+            && self.adaptation.is_none()
+            && self.recurrent.is_none()
+    }
+}
+
+/// Threshold adaptation: `theta_t = threshold + adapt · a_{t−1}`, `a_t = rho · a_{t−1} + spk_t`.
+#[derive(Debug, Clone)]
+pub struct Adaptation {
+    /// `exp(-dt/tau_adapt)`.
+    pub rho: f32,
+    /// Threshold increase per spike.
+    pub adapt: f32,
+}
+
+/// Recurrent weights of a layer of `size` neurons.
+#[derive(Debug, Clone)]
+pub struct Recurrent {
+    pub size: usize,
+    /// Row-major `[size × size]`: row = receiving neuron, column = sending neuron.
+    pub weights: Vec<f32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,13 +297,15 @@ fn decode_weights_opt(
 /// Load and resolve a `.thx` artifact from disk.
 ///
 /// Checks `format_version` before any further parsing (ADR-0006).
-/// Verifies CRC32 integrity of the `model` JSON block.
+/// Verifies CRC32 of `metadata.model_canonical`, requires the outer `model`
+/// block to equal that sealed copy, and resolves layers from the sealed copy.
 ///
 /// # Errors
 ///
 /// Returns [`SimError`] for any of: `E0001` (not found), `E0002` (wrong version),
 /// `E0003` (unknown layer type), `E0004` (dimension mismatch), `E0005` (invalid LIF
-/// params), `E0006/E0007` (weight decode errors), `E0008` (JSON parse), `E0009` (CRC32).
+/// params), `E0006/E0007` (weight decode errors), `E0008` (JSON parse), `E0009` (CRC32),
+/// `E0012` (`model` ≠ `model_canonical`).
 pub fn load(path: &str) -> Result<ResolvedModel, SimError> {
     let content = std::fs::read_to_string(path).map_err(|_| SimError::ArtifactNotFound {
         path: path.to_string(),
@@ -263,7 +321,7 @@ pub fn load(path: &str) -> Result<ResolvedModel, SimError> {
 ///
 /// # Errors
 ///
-/// Returns [`SimError`] for `E0002` (wrong version), `E0003`–`E0009` (see [`load`]).
+/// Returns [`SimError`] for `E0002` (wrong version), `E0003`–`E0009`, `E0012` (see [`load`]).
 /// Does **not** produce `E0001` (`ArtifactNotFound`) — there is no path.
 pub fn load_from_str(json: &str) -> Result<ResolvedModel, SimError> {
     // Parse the raw JSON.
@@ -281,11 +339,14 @@ pub fn load_from_str(json: &str) -> Result<ResolvedModel, SimError> {
         });
     }
 
-    // CRC32 integrity check.
+    // CRC32 covers model_canonical only. Require the outer model to match it,
+    // then execute the sealed layers — never a divergent model.layers edit.
     verify_crc32(&artifact)?;
+    let sealed_layers = sealed_layers_matching_model(json, &artifact)?;
 
-    // Resolve all layers.
-    resolve_model(&artifact)
+    let mut sealed = artifact;
+    sealed.model.layers = sealed_layers;
+    resolve_model(&sealed)
 }
 
 /// Verify that `metadata.model_canonical` hashes to `metadata.crc32`.
@@ -299,6 +360,38 @@ fn verify_crc32(artifact: &ThxArtifact) -> Result<(), SimError> {
         return Err(SimError::IntegrityCheckFailed);
     }
     Ok(())
+}
+
+/// Require `root.model == parse(model_canonical)` and return the sealed layers.
+///
+/// The CRC check alone is not enough: it hashes `model_canonical`, while a
+/// naive loader would execute `model.layers`. A post-seal edit of `layers`
+/// that leaves `model_canonical` and `crc32` untouched must be refused.
+fn sealed_layers_matching_model(
+    json: &str,
+    artifact: &ThxArtifact,
+) -> Result<Vec<serde_json::Value>, SimError> {
+    let root: serde_json::Value =
+        serde_json::from_str(json).map_err(|e| SimError::JsonParseError {
+            detail: e.to_string(),
+        })?;
+    let outer = root.get("model").ok_or_else(|| SimError::JsonParseError {
+        detail: "artifact is missing the model block".into(),
+    })?;
+    let sealed: serde_json::Value = serde_json::from_str(&artifact.metadata.model_canonical)
+        .map_err(|e| SimError::JsonParseError {
+            detail: format!("model_canonical is not valid JSON: {e}"),
+        })?;
+    if outer != &sealed {
+        return Err(SimError::ModelSealMismatch);
+    }
+    let layers = sealed
+        .get("layers")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| SimError::JsonParseError {
+            detail: "model_canonical is missing a layers array".into(),
+        })?;
+    Ok(layers.clone())
 }
 
 fn resolve_model(artifact: &ThxArtifact) -> Result<ResolvedModel, SimError> {
@@ -327,7 +420,26 @@ fn resolve_model(artifact: &ThxArtifact) -> Result<ResolvedModel, SimError> {
             ResolvedLayer::Conv2d(_) | ResolvedLayer::Flatten(_) => {
                 prev_out = None;
             }
-            ResolvedLayer::Lif(_) => {}
+            ResolvedLayer::Lif(lif) => {
+                if !lif.spiking && idx + 1 != artifact.model.layers.len() {
+                    return Err(SimError::InvalidLifParam {
+                        layer_idx: idx,
+                        message: "a readout is not the last layer".into(),
+                        reason: "a readout's output is a membrane potential, not spikes".into(),
+                        fix: "recompile the model with the readout last".into(),
+                    });
+                }
+                if let (Some(recurrent), Some(prev)) = (&lif.recurrent, prev_out)
+                    && recurrent.size != prev
+                {
+                    return Err(SimError::DimensionMismatch {
+                        layer_idx: idx,
+                        prev_idx: idx - 1,
+                        expected: recurrent.size,
+                        got: prev,
+                    });
+                }
+            }
         }
 
         layers.push(resolved);
@@ -406,13 +518,14 @@ fn resolve_layer(v: &serde_json::Value, idx: usize) -> Result<ResolvedLayer, Sim
                     fix: "recompile from a model with tau_mem > 1.0 ms".into(),
                 });
             }
-            Ok(ResolvedLayer::Lif(LifLayer {
-                threshold: l.threshold,
-                alpha: l.alpha,
-                alpha_syn: l.alpha_syn,
+            Ok(ResolvedLayer::Lif(LifLayer::plain(
+                l.threshold,
+                l.alpha,
+                l.alpha_syn,
                 reset,
-            }))
+            )))
         }
+        "neuron" => resolve_neuron(v, idx),
         "conv2d" => resolve_conv(v, idx),
         "flatten" => {
             let f: FlattenRaw =
@@ -426,10 +539,156 @@ fn resolve_layer(v: &serde_json::Value, idx: usize) -> Result<ResolvedLayer, Sim
         }
         other => Err(SimError::JsonParseError {
             detail: format!(
-                "layer[{idx}] unknown type \"{other}\"; expected \"dense\", \"lif\", \"conv2d\", or \"flatten\""
+                "layer[{idx}] unknown type \"{other}\"; expected \"dense\", \"lif\", \"neuron\", \"conv2d\", or \"flatten\""
             ),
         }),
     }
+}
+
+/// Raw `"neuron"` entry. Unknown fields are refused: a parameter this
+/// simulator does not apply must not be dropped silently.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NeuronRaw {
+    #[serde(rename = "type")]
+    _type: String,
+    spiking: bool,
+    alpha: f32,
+    synapse: String,
+    alpha_syn: Option<f32>,
+    alpha_syn_scale: Option<f32>,
+    threshold: Option<f32>,
+    reset: Option<String>,
+    rho: Option<f32>,
+    adapt: f32,
+    recurrent_size: Option<usize>,
+    recurrent_weights_b64: Option<String>,
+}
+
+fn resolve_neuron(v: &serde_json::Value, idx: usize) -> Result<ResolvedLayer, SimError> {
+    let n: NeuronRaw = serde_json::from_value(v.clone()).map_err(|e| SimError::JsonParseError {
+        detail: format!("layer[{idx}] neuron parse error: {e}"),
+    })?;
+    let invalid = |message: String, reason: &str| SimError::InvalidLifParam {
+        layer_idx: idx,
+        message,
+        reason: reason.to_string(),
+        fix: "recompile the model with thrindex".into(),
+    };
+    unit_decay("alpha", n.alpha, idx)?;
+    if let Some(alpha_syn) = n.alpha_syn {
+        unit_decay("alpha_syn", alpha_syn, idx)?;
+    }
+    let alpha_syn_scale = match (n.synapse.as_str(), n.alpha_syn, n.alpha_syn_scale) {
+        ("exponential", _, None) => None,
+        ("alpha", Some(_), Some(scale)) if scale.is_finite() && scale > 0.0 => Some(scale),
+        (synapse, ..) => {
+            return Err(invalid(
+                format!(
+                    "synapse \"{synapse}\" with alpha_syn={:?}, alpha_syn_scale={:?}",
+                    n.alpha_syn, n.alpha_syn_scale
+                ),
+                "an exponential synapse has no scale; an alpha synapse needs alpha_syn and a positive scale",
+            ));
+        }
+    };
+
+    let mut layer = LifLayer {
+        threshold: 0.0,
+        alpha: n.alpha,
+        alpha_syn: n.alpha_syn,
+        reset: ResetMode::Subtract,
+        alpha_syn_scale,
+        adaptation: None,
+        recurrent: None,
+        spiking: n.spiking,
+    };
+
+    if n.spiking {
+        resolve_firing(&n, idx, &mut layer)?;
+    } else if n.threshold.is_some()
+        || n.reset.is_some()
+        || n.rho.is_some()
+        || n.adapt != 0.0
+        || n.recurrent_size.is_some()
+        || n.recurrent_weights_b64.is_some()
+    {
+        return Err(invalid(
+            "a readout has a threshold, reset, adaptation, or recurrent weights".into(),
+            "a readout integrates and never fires",
+        ));
+    }
+    Ok(ResolvedLayer::Lif(layer))
+}
+
+/// A decay per step, `exp(-dt/tau)` for `tau > dt`, lies in `(0, 1]`.
+fn unit_decay(name: &str, value: f32, idx: usize) -> Result<(), SimError> {
+    if value > 0.0 && value <= 1.0 {
+        return Ok(());
+    }
+    Err(SimError::InvalidLifParam {
+        layer_idx: idx,
+        message: format!("{name}={value} is outside (0, 1]"),
+        reason: "a decay per step is exp(-dt/tau) for tau > dt".into(),
+        fix: "recompile the model with thrindex".into(),
+    })
+}
+
+/// Threshold, reset, adaptation, and recurrence of a spiking `"neuron"` entry.
+fn resolve_firing(n: &NeuronRaw, idx: usize, layer: &mut LifLayer) -> Result<(), SimError> {
+    let invalid = |message: String, reason: &str| SimError::InvalidLifParam {
+        layer_idx: idx,
+        message,
+        reason: reason.to_string(),
+        fix: "recompile the model with thrindex".into(),
+    };
+    let threshold = n.threshold.filter(|t| t.is_finite()).ok_or_else(|| {
+        invalid(
+            "a spiking neuron has no finite threshold".into(),
+            "the neuron fires at its threshold",
+        )
+    })?;
+    layer.threshold = threshold;
+    layer.reset = match n.reset.as_deref() {
+        Some("subtract") => ResetMode::Subtract,
+        Some("zero") => ResetMode::Zero,
+        other => {
+            return Err(invalid(
+                format!("reset {other:?}"),
+                "only \"subtract\" and \"zero\" are supported",
+            ));
+        }
+    };
+    layer.adaptation = match n.rho {
+        None if n.adapt == 0.0 => None,
+        Some(rho) if n.adapt.is_finite() && n.adapt > 0.0 => {
+            unit_decay("rho", rho, idx)?;
+            Some(Adaptation {
+                rho,
+                adapt: n.adapt,
+            })
+        }
+        _ => {
+            return Err(invalid(
+                format!("rho={:?} with adapt={}", n.rho, n.adapt),
+                "an adaptive threshold needs rho and adapt > 0 together",
+            ));
+        }
+    };
+    layer.recurrent = match (n.recurrent_size, n.recurrent_weights_b64.as_ref()) {
+        (None, None) => None,
+        (Some(size), Some(b64)) if size > 0 => Some(Recurrent {
+            size,
+            weights: decode_weights(b64, size * size, idx, "recurrent_weights")?,
+        }),
+        _ => {
+            return Err(invalid(
+                "recurrent_size and recurrent_weights_b64 do not match".into(),
+                "a recurrent layer has a positive size and size × size weights",
+            ));
+        }
+    };
+    Ok(())
 }
 
 fn resolve_conv(v: &serde_json::Value, idx: usize) -> Result<ResolvedLayer, SimError> {
@@ -552,4 +811,64 @@ fn decode_delays(
         }
     }
     Ok(Some(delays))
+}
+
+#[cfg(test)]
+mod seal_tests {
+    use super::load_from_str;
+    use crate::error::SimError;
+
+    /// Frozen M2 fixture — `model` equals `model_canonical`; CRC is valid.
+    const M2_DENSE_LIF: &str =
+        include_str!("../../thrindex-compiler/tests/fixtures/m2_dense_lif.thx");
+
+    #[test]
+    fn sealed_fixture_loads() {
+        load_from_str(M2_DENSE_LIF).expect("intact fixture must load");
+    }
+
+    #[test]
+    fn edited_layers_with_intact_crc_are_refused() {
+        let mut root: serde_json::Value = serde_json::from_str(M2_DENSE_LIF).expect("fixture JSON");
+        // Flip a weight character in the outer model only. CRC still covers the
+        // unchanged model_canonical, which is the historical checksum gap.
+        let weights = root["model"]["layers"][0]["weights_b64"]
+            .as_str()
+            .expect("dense weights")
+            .to_string();
+        let mut tampered = weights.into_bytes();
+        // Base64 alphabet — swap first char to a different valid character.
+        tampered[0] = if tampered[0] == b'A' { b'Q' } else { b'A' };
+        root["model"]["layers"][0]["weights_b64"] =
+            serde_json::Value::String(String::from_utf8(tampered).unwrap());
+        let edited = serde_json::to_string(&root).unwrap();
+
+        let err = load_from_str(&edited).expect_err("tampered layers must not load");
+        assert!(
+            matches!(err, SimError::ModelSealMismatch),
+            "expected ModelSealMismatch, got {err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "E0012: artifact model does not match the sealed model_canonical\n\
+             Why: the model block was changed after the artifact was sealed, or \
+             model_canonical was copied from a different file.\n\
+             Fix: recompile the model with thrindex; do not hand-edit a sealed .thx.\n\
+             Docs: https://docs.thrindex.com/errors/E0012"
+        );
+    }
+
+    #[test]
+    fn key_order_of_the_outer_model_does_not_matter() {
+        // model_canonical is sorted; the outer block is not. Same content must load.
+        let root: serde_json::Value = serde_json::from_str(M2_DENSE_LIF).expect("fixture JSON");
+        let mut reordered = serde_json::Map::new();
+        reordered.insert("metadata".into(), root["metadata"].clone());
+        reordered.insert("model".into(), root["model"].clone());
+        reordered.insert("target".into(), root["target"].clone());
+        reordered.insert("thrindex_version".into(), root["thrindex_version"].clone());
+        reordered.insert("format_version".into(), root["format_version"].clone());
+        let json = serde_json::to_string(&serde_json::Value::Object(reordered)).unwrap();
+        load_from_str(&json).expect("reordered keys with identical content must load");
+    }
 }

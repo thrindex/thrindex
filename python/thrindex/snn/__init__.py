@@ -19,6 +19,7 @@ from thrindex.snn.conv2d import Conv2d
 from thrindex.snn.dense import Dense
 from thrindex.snn.flatten import Flatten
 from thrindex.snn.lif import LIF, LIFState
+from thrindex.snn.readout import LI
 from thrindex.snn.sequential import RecordedForward, Sequential
 from thrindex.snn.surrogate import FastSigmoid
 
@@ -27,6 +28,7 @@ __all__ = [
     "Dense",
     "FastSigmoid",
     "Flatten",
+    "LI",
     "LIF",
     "LIFState",
     "RecordedForward",

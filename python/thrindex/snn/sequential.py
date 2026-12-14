@@ -20,6 +20,7 @@ from torch import Tensor
 
 from thrindex.snn.dense import Dense
 from thrindex.snn.lif import LIF, LIFState
+from thrindex.snn.readout import LI
 
 __all__ = ["RecordedForward", "Sequential"]
 
@@ -29,8 +30,9 @@ class RecordedForward:
     """Output of :meth:`Sequential.forward_recorded`.
 
     ``output`` matches :meth:`Sequential.forward`. ``layer_spikes`` maps a layer
-    index to ``[T, batch, ...]``. ``membrane`` does the same for each recorded
-    LIF, and the value is the potential before reset.
+    index to its output ``[T, batch, ...]`` (spikes, or the membrane of an
+    ``LI`` readout). ``membrane`` does the same for each recorded ``LIF`` and
+    ``LI``, and the value is the potential before reset.
     """
 
     output: Tensor
@@ -42,21 +44,22 @@ class Sequential(nn.Module):
     """Temporally-unrolled SNN container.
 
     Accepts any sequence of :class:`~torch.nn.Module` layers and unrolls them
-    across the time axis ``T`` of the input tensor.  ``LIF`` layers are
-    identified at runtime; their state is initialized to zeros and threaded
+    across the time axis ``T`` of the input tensor.  ``LIF`` and ``LI`` layers
+    are identified at runtime; their state is initialized to zeros and threaded
     across timesteps.  All other layers are called without state.
 
     Parameters
     ----------
     *layers:
-        Modules to apply in order at each timestep.  ``LIF`` layers are handled
-        specially (state threading); everything else is called with ``layer(x)``.
+        Modules to apply in order at each timestep.  ``LIF`` and ``LI`` layers are
+        handled specially (state threading); everything else is called with ``layer(x)``.
 
     Input shape:
         ``[T, batch, *]`` — time-first convention.
 
     Output shape:
-        ``[T, batch, *]`` — the spike output of the last layer at each timestep.
+        ``[T, batch, *]`` — the output of the last layer at each timestep: spikes,
+        or the membrane potential when the last layer is an ``LI`` readout.
 
     Example::
 
@@ -133,18 +136,10 @@ class Sequential(nn.Module):
             h: Tensor = x[_t]
             for i, layer in enumerate(self._layers):
                 mem_t: Tensor | None = None
-                if isinstance(layer, LIF):
+                if isinstance(layer, (LIF, LI)):
                     if i not in lif_states:
-                        lif_states[i] = LIFState(
-                            mem=torch.zeros_like(h),
-                            syn=(
-                                torch.zeros_like(h)
-                                if layer.tau_syn is not None
-                                else None
-                            ),
-                        )
-                    spk, lif_states[i], mem_t = layer.step(h, lif_states[i])
-                    h = spk
+                        lif_states[i] = layer.initial_state(h)
+                    h, lif_states[i], mem_t = layer.step(h, lif_states[i])
                 elif isinstance(layer, Dense) and layer.delay > 0:
                     h = _delayed_dense(layer, h, delay_hist, i)
                 else:

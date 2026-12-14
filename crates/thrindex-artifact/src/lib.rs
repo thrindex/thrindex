@@ -50,7 +50,7 @@ mod wire;
 pub use artifact::{Artifact, SUPPORTED_VERSIONS};
 pub use error::ArtifactError;
 pub use integrity::{expected_sim_capability_hash, hash_lower_capability};
-pub use layers::{Conv2dLayer, DenseLayer, FlattenLayer, Layer, LifLayer};
+pub use layers::{Conv2dLayer, DenseLayer, FlattenLayer, Layer, LifLayer, NeuronLayer};
 pub use resource::{ResourceSummary, summarize_layers};
 
 /// Parse a `.thx` artifact from a UTF-8 string.
@@ -96,6 +96,7 @@ pub fn parse_bytes(bytes: &[u8]) -> Result<Artifact, ArtifactError> {
     }
 
     integrity::verify_crc32(&wire.metadata.model_canonical, &wire.metadata.crc32)?;
+    integrity::verify_model_matches_canonical(content, &wire.metadata.model_canonical)?;
 
     if let Some(report) = wire.model.resource_report.as_ref() {
         resource::check_report(report, &wire.model.layers)?;

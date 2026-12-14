@@ -17,20 +17,22 @@ use std::collections::HashMap;
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use thrindex_compiler::compile;
-use thrindex_sim::{SimConfig, model, raster::SpikeRaster, sim};
+use thrindex_sim::{EnergyModel, SimConfig, model, raster::SpikeRaster, sim};
 
 // ── Module ────────────────────────────────────────────────────────────────────
 
 /// The `thrindex._core` Python extension module.
 ///
 /// Exposed callables:
-/// - `run_sim(artifact_path, input_spikes, threads, seed) -> (spikes, stats, transcript)`
+/// - `run_sim(artifact_path, input_spikes, threads, seed, pj_per_syn_op, energy_source) -> (spikes, stats, transcript)`
+/// - `run_sim_recorded(...)` — the same, plus `membrane`: layer index → `[batch][T][neurons]`
 /// - `check_artifact(path) -> None  # raises on error`
 /// - `compile_to_thx(ir_json, target) -> (thx_json, advisory_or_none)`
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(run_sim, m)?)?;
+    m.add_function(wrap_pyfunction!(run_sim_recorded, m)?)?;
     m.add_function(wrap_pyfunction!(check_artifact, m)?)?;
     m.add_function(wrap_pyfunction!(compile_to_thx, m)?)?;
     Ok(())
@@ -51,6 +53,10 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 ///     Thread count.  0 = Rayon default.  1 = sequential.
 /// `seed` : int
 ///     Encoder seed passed through for transcript provenance only.
+/// `pj_per_syn_op` : float | None
+///     Energy per synaptic operation in pJ. Requires `energy_source`.
+/// `energy_source` : str | None
+///     Provenance for `pj_per_syn_op`. Both must be set for energy to appear.
 ///
 /// Returns
 /// -------
@@ -65,18 +71,106 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
 // alternative exists at the FFI boundary.
 #[allow(clippy::type_complexity)]
 #[pyfunction]
-#[pyo3(signature = (artifact_path, input_spikes, threads=0, seed=0))]
+#[pyo3(signature = (artifact_path, input_spikes, threads=0, seed=0, pj_per_syn_op=None, energy_source=None))]
 fn run_sim(
     artifact_path: &str,
     input_spikes: Vec<Vec<Vec<f32>>>,
     threads: usize,
     seed: u64,
+    pj_per_syn_op: Option<f64>,
+    energy_source: Option<String>,
 ) -> PyResult<(Vec<Vec<Vec<f32>>>, HashMap<String, f64>, String)> {
+    let (spikes, stats, transcript, _membrane) = simulate(
+        artifact_path,
+        &input_spikes,
+        threads,
+        seed,
+        pj_per_syn_op,
+        energy_source.as_deref(),
+        false,
+    )?;
+    Ok((spikes, stats, transcript))
+}
+
+/// [`run_sim`], also returning each neuron layer's membrane potential.
+///
+/// Returns `(spikes, stats_dict, transcript, membrane)` where `membrane` maps a
+/// layer index to `list[batch][T][neurons]`: the potential before reset, the
+/// value the threshold was compared with (for a readout, its output).  Spikes,
+/// stats, and transcript are identical to `run_sim`'s.
+#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::type_complexity)]
+#[pyfunction]
+#[pyo3(signature = (artifact_path, input_spikes, threads=0, seed=0, pj_per_syn_op=None, energy_source=None))]
+fn run_sim_recorded(
+    artifact_path: &str,
+    input_spikes: Vec<Vec<Vec<f32>>>,
+    threads: usize,
+    seed: u64,
+    pj_per_syn_op: Option<f64>,
+    energy_source: Option<String>,
+) -> PyResult<(
+    Vec<Vec<Vec<f32>>>,
+    HashMap<String, f64>,
+    String,
+    HashMap<usize, Vec<Vec<Vec<f32>>>>,
+)> {
+    let (spikes, stats, transcript, membrane) = simulate(
+        artifact_path,
+        &input_spikes,
+        threads,
+        seed,
+        pj_per_syn_op,
+        energy_source.as_deref(),
+        true,
+    )?;
+    Ok((spikes, stats, transcript, membrane))
+}
+
+/// Shared body of `run_sim` and `run_sim_recorded`.
+#[allow(clippy::type_complexity)]
+fn simulate(
+    artifact_path: &str,
+    input_spikes: &[Vec<Vec<f32>>],
+    threads: usize,
+    seed: u64,
+    pj_per_syn_op: Option<f64>,
+    energy_source: Option<&str>,
+    record: bool,
+) -> PyResult<(
+    Vec<Vec<Vec<f32>>>,
+    HashMap<String, f64>,
+    String,
+    HashMap<usize, Vec<Vec<Vec<f32>>>>,
+)> {
+    let energy = match (pj_per_syn_op, energy_source) {
+        (Some(pj), Some(source)) => EnergyModel::checked(pj, source),
+        (None, None) => None,
+        _ => {
+            return Err(PyValueError::new_err(
+                "pj_per_syn_op and energy_source must both be set, or both omitted",
+            ));
+        }
+    };
+    if pj_per_syn_op.is_some() && energy.is_none() {
+        return Err(PyValueError::new_err(
+            "pj_per_syn_op must be a finite number > 0 and energy_source must be non-empty",
+        ));
+    }
+
     let resolved = model::load(artifact_path).map_err(|e| PyValueError::new_err(e.to_string()))?;
 
     let config = SimConfig { threads };
-    let output = sim::run(&resolved, &input_spikes, &config)
-        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let recorded = if record {
+        sim::run_recorded(&resolved, input_spikes, &config)
+    } else {
+        sim::run(&resolved, input_spikes, &config).map(|output| sim::RecordedOutput {
+            output,
+            membrane: Vec::new(),
+        })
+    }
+    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let output = recorded.output;
 
     // Build raster for transcript rendering (first sample only).
     let in_features = input_spikes
@@ -94,9 +188,9 @@ fn run_sim(
         &raster,
         Some(seed),
         env!("CARGO_PKG_VERSION"),
+        energy.as_ref(),
     );
 
-    let spikes = output.spikes.clone();
     let mut stats: HashMap<String, f64> = HashMap::new();
     #[allow(clippy::cast_precision_loss)]
     stats.insert("total_spikes".to_string(), output.stats.total_spikes as f64);
@@ -104,7 +198,15 @@ fn run_sim(
     stats.insert("synaptic_ops".to_string(), output.stats.synaptic_ops as f64);
     stats.insert("wall_secs".to_string(), output.stats.wall_secs);
 
-    Ok((spikes, stats, transcript))
+    // Per sample [(layer, trace)] → per layer [sample][T][neurons].
+    let mut membrane: HashMap<usize, Vec<Vec<Vec<f32>>>> = HashMap::new();
+    for sample in recorded.membrane {
+        for (layer, trace) in sample {
+            membrane.entry(layer).or_default().push(trace);
+        }
+    }
+
+    Ok((output.spikes, stats, transcript, membrane))
 }
 
 // ── check_artifact ────────────────────────────────────────────────────────────

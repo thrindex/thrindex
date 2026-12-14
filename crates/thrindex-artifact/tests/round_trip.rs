@@ -333,3 +333,31 @@ fn corrupt_crc32_is_rejected() {
         other => panic!("expected IntegrityCheckFailed, got {other:?}"),
     }
 }
+
+// ── Edited layers with an intact CRC are rejected ─────────────────────────────
+
+#[test]
+fn edited_layers_with_intact_crc_are_rejected() {
+    let manifest_dir = env!("CARGO_MANIFEST_DIR");
+    let path = format!("{manifest_dir}/../thrindex-compiler/tests/fixtures/m2_dense_lif.thx");
+    let original = std::fs::read_to_string(&path).expect("read m2 fixture");
+    parse_bytes(original.as_bytes()).expect("intact fixture parses");
+
+    // Change one weight in the outer model only; model_canonical and crc32 stay valid.
+    let edited = original.replacen(
+        "\"weights_b64\": \"AACAPwAAAAAAAAAAAACAPw==\"",
+        "\"weights_b64\": \"AACAQAAAAAAAAAAAAACAPw==\"",
+        1,
+    );
+    assert_ne!(
+        edited, original,
+        "the fixture text must contain the weights"
+    );
+
+    match parse_bytes(edited.as_bytes()) {
+        Err(ArtifactError::InvalidContent { detail }) => {
+            assert!(detail.contains("model_canonical"), "got {detail}");
+        }
+        other => panic!("expected InvalidContent for a seal mismatch, got {other:?}"),
+    }
+}

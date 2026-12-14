@@ -104,7 +104,7 @@ optimizer.step()
 | **Typed errors** | Stable `E####` error codes — every error tells you what happened, why, and how to fix it |
 | **Sealed artifact** | `thx.compile` writes a `.thx` file. The simulator runs dense, convolution, flatten, LIF, and dense delays. |
 | **Traces** | `model.forward_recorded(x)` returns the same spikes plus per-layer rasters and the pre-reset membrane |
-| **Datasets** | `thrindex.datasets`: SHD, N-MNIST, DVS Gesture, CIFAR10-DVS. Install with `pip install "thrindex[datasets]"` |
+| **Datasets** | `thrindex.datasets`: SHD, SSC (train, valid, and test; `open_ssc` reads one recording at a time), N-MNIST, DVS Gesture, CIFAR10-DVS. Install with `pip install "thrindex[datasets]"` |
 
 ---
 

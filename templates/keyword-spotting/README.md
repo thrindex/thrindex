@@ -79,5 +79,7 @@ thrindex run model.thx --seed 0
 
 ## Energy estimate
 
-`thrindex run` prints a modeled energy estimate.  See [docs/energy.md](../../docs/energy.md)
-for the formula and coefficient.
+`thrindex run` always prints the synaptic operation count. It prints a modeled
+energy estimate only when you supply `--pj-per-syn-op` and `--energy-source`;
+there is no default coefficient. See [docs/energy.md](../../docs/energy.md)
+for the formula.
