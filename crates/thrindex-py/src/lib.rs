@@ -28,8 +28,8 @@ use thrindex_sim::{EnergyModel, SimConfig, model, raster::SpikeRaster, sim};
 /// - `run_sim_recorded(...)` — the same, plus `membrane`: layer index → `[batch][T][neurons]`
 /// - `check_artifact(path) -> None  # raises on error`
 /// - `compile_to_thx(ir_json, target) -> (thx_json, advisory_or_none)`
-#[pymodule]
-fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pymodule(name = "_core")]
+fn core_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(run_sim, m)?)?;
     m.add_function(wrap_pyfunction!(run_sim_recorded, m)?)?;

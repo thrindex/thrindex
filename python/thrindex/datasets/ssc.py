@@ -50,7 +50,9 @@ class HeidelbergSplit:
     :meth:`close`; nothing here stacks the split.
     """
 
-    def __init__(self, path: str | Path, *, timesteps: int, n_units: int, max_time_s: float) -> None:
+    def __init__(
+        self, path: str | Path, *, timesteps: int, n_units: int, max_time_s: float
+    ) -> None:
         if timesteps < 1:
             raise ValueError(f"timesteps={timesteps} must be at least 1")
         try:
@@ -95,7 +97,7 @@ class HeidelbergSplit:
     def close(self) -> None:
         self._handle.close()
 
-    def __enter__(self) -> "HeidelbergSplit":
+    def __enter__(self) -> HeidelbergSplit:
         return self
 
     def __exit__(self, *_exc: object) -> None:
@@ -123,7 +125,9 @@ def open_ssc(
         Number of bins across ``max_time_s`` (1 s).
     """
     _check_split(split)
-    return HeidelbergSplit(ensure_ssc(root, split), timesteps=timesteps, n_units=n_units, max_time_s=max_time_s)
+    return HeidelbergSplit(
+        ensure_ssc(root, split), timesteps=timesteps, n_units=n_units, max_time_s=max_time_s
+    )
 
 
 def load_ssc(
@@ -144,7 +148,9 @@ def load_ssc(
         labels = torch.zeros(len(view), dtype=torch.long)
         for index in range(len(view)):
             frames[index], labels[index] = view.at(index)
-    return SpikeDataset(spikes=frames, labels=labels, split=split, timesteps=timesteps, source="ssc")
+    return SpikeDataset(
+        spikes=frames, labels=labels, split=split, timesteps=timesteps, source="ssc"
+    )
 
 
 def ensure_ssc(root: str | Path, split: str) -> Path:
@@ -160,7 +166,9 @@ def ensure_ssc(root: str | Path, split: str) -> Path:
     urllib.request.urlretrieve(SSC_URLS[split], partial)  # noqa: S310 — the URL is a fixed table
     if _md5(partial) != SSC_MD5[split]:
         partial.unlink(missing_ok=True)
-        raise RuntimeError(f"ssc_{split}.h5.gz does not match the publisher's MD5; the download was discarded.")
+        raise RuntimeError(
+            f"ssc_{split}.h5.gz does not match the publisher's MD5; the download was discarded."
+        )
     os.replace(partial, gz_path)
     unpack_h5_gz(gz_path, path)
     return path

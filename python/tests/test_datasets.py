@@ -58,19 +58,29 @@ def test_load_shd_reads_the_hdf5_layout(tmp_path: Path) -> None:
     assert loaded.spikes[1].sum().item() == 0.0
 
 
-def _heidelberg_file(path: Path, times: list, units: list, labels: list[int], keys: list[bytes] | None = None) -> None:
+def _heidelberg_file(
+    path: Path,
+    times: list[list[float]],
+    units: list[list[int]],
+    labels: list[int],
+    keys: list[bytes] | None = None,
+) -> None:
     h5py = pytest.importorskip("h5py")
     import numpy as np  # pyright: ignore[reportMissingImports]
 
-    def ragged(rows: list, dtype: Any) -> Any:
+    def ragged(rows: list[list[float]] | list[list[int]], dtype: Any) -> Any:
         out = np.empty(len(rows), dtype=object)
         for i, row in enumerate(rows):
             out[i] = np.asarray(row, dtype=dtype)
         return out
 
     with h5py.File(path, "w") as handle:
-        handle.create_dataset("spikes/times", data=ragged(times, np.float16), dtype=h5py.vlen_dtype(np.float16))
-        handle.create_dataset("spikes/units", data=ragged(units, np.uint16), dtype=h5py.vlen_dtype(np.uint16))
+        handle.create_dataset(
+            "spikes/times", data=ragged(times, np.float16), dtype=h5py.vlen_dtype(np.float16)
+        )
+        handle.create_dataset(
+            "spikes/units", data=ragged(units, np.uint16), dtype=h5py.vlen_dtype(np.uint16)
+        )
         handle.create_dataset("labels", data=np.array(labels, dtype=np.uint16))
         if keys is not None:
             handle.create_dataset("extra/keys", data=np.array(keys, dtype="S8"))
@@ -103,7 +113,9 @@ def test_open_ssc_reads_one_recording_at_a_time_over_one_second(tmp_path: Path) 
 def test_load_ssc_stacks_a_split_and_names_it(tmp_path: Path) -> None:
     from thrindex.datasets import load_ssc
 
-    _heidelberg_file(tmp_path / "ssc_test.h5", times=[[0.25], [0.75]], units=[[1], [2]], labels=[5, 6])
+    _heidelberg_file(
+        tmp_path / "ssc_test.h5", times=[[0.25], [0.75]], units=[[1], [2]], labels=[5, 6]
+    )
     loaded = load_ssc(tmp_path, "test", timesteps=4, n_units=4)
     assert loaded.split == "test" and loaded.source == "ssc"
     assert loaded.spikes.shape == (2, 4, 4)
@@ -118,21 +130,28 @@ def test_ssc_refuses_a_split_the_publisher_does_not_ship(tmp_path: Path) -> None
         open_ssc(tmp_path, "validation")
 
 
-def test_ssc_discards_a_download_that_does_not_match_the_md5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ssc_discards_a_download_that_does_not_match_the_md5(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.request
+
     import thrindex.datasets.ssc as ssc
 
     def fake_retrieve(url: str, dest: Path) -> None:
         Path(dest).write_bytes(b"not the archive")
 
-    monkeypatch.setattr(ssc.urllib.request, "urlretrieve", fake_retrieve)
+    monkeypatch.setattr(urllib.request, "urlretrieve", fake_retrieve)
     with pytest.raises(RuntimeError, match="MD5"):
         ssc.ensure_ssc(tmp_path, "valid")
     assert list(tmp_path.iterdir()) == []
 
 
-def test_ssc_unpacks_a_verified_archive_and_removes_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_ssc_unpacks_a_verified_archive_and_removes_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import gzip
     import hashlib
+    import urllib.request
 
     import thrindex.datasets.ssc as ssc
 
@@ -140,7 +159,10 @@ def test_ssc_unpacks_a_verified_archive_and_removes_it(tmp_path: Path, monkeypat
     _heidelberg_file(source, times=[[0.1]], units=[[0]], labels=[1])
     archive = gzip.compress(source.read_bytes())
     monkeypatch.setitem(ssc.SSC_MD5, "valid", hashlib.md5(archive).hexdigest())
-    monkeypatch.setattr(ssc.urllib.request, "urlretrieve", lambda url, dest: Path(dest).write_bytes(archive))
+    def fake_retrieve(url: str, dest: Path) -> None:
+        Path(dest).write_bytes(archive)
+
+    monkeypatch.setattr(urllib.request, "urlretrieve", fake_retrieve)
     root = tmp_path / "root"
     path = ssc.ensure_ssc(root, "valid")
     assert path == root / "ssc_valid.h5" and path.read_bytes() == source.read_bytes()

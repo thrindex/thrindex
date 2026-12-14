@@ -118,8 +118,8 @@ def open_event_camera(
     if timesteps < 1:
         raise ValueError(f"timesteps={timesteps} must be at least 1")
     try:
-        import tonic.datasets as datasets
-        import tonic.transforms as transforms
+        import tonic.datasets as datasets  # pyright: ignore[reportMissingImports]
+        import tonic.transforms as transforms  # pyright: ignore[reportMissingImports]
     except ImportError as exc:
         raise ImportError(
             "tonic is required for event-camera datasets. "
@@ -143,7 +143,7 @@ def _materialize(kind: str, root: str | Path, split: str, *, timesteps: int) -> 
     view = open_event_camera(kind, root, split, timesteps=timesteps)
     if len(view) == 0:
         dataset_cls_name = _CAMERA[kind]
-        import tonic.datasets as datasets
+        import tonic.datasets as datasets  # pyright: ignore[reportMissingImports]
 
         sensor = tuple(getattr(datasets, dataset_cls_name).sensor_size)
         spikes = torch.zeros(0, timesteps, sensor[2], sensor[1], sensor[0])
